@@ -13,6 +13,7 @@ import {
 } from "./globalRename";
 import { insertGlobalAliases } from "./transform";
 import { SourceMetadata } from "./sourceMetadata";
+import { markTruncatedExpressions } from "./truncatedCall";
 import { removeUnusedLocals } from "./removeUnused";
 import { foldConstants } from "./constantFold";
 import { buildRequireWrapperAst, GeneratedStatement } from "./generatedAst";
@@ -2282,6 +2283,7 @@ export class Minifier {
         }
         const sourceText = fs.readFileSync(fullResolvePath).toString();
         const ast = Parser.parse(sourceText, this.luaParseSettings) as Chunk;
+        markTruncatedExpressions(ast, sourceText);
         input = {
           sourceText,
           ast,
