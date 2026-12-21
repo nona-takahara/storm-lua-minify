@@ -324,12 +324,7 @@ export function analyzeControlFlow(
   };
 
   analyzeUnit(chunk.body, "chunk");
-  const dominators = computeDominators(units, nodes);
-  const nodeDominates = (
-    first: ControlFlowNode,
-    last: ControlFlowNode,
-  ): boolean =>
-    first.unit === last.unit && (dominators.get(last)?.has(first) ?? false);
+  const nodeDominates = computeDominance(units, nodes);
 
   return {
     version,
@@ -348,47 +343,119 @@ export function analyzeControlFlow(
   };
 }
 
-function computeDominators(
+/**
+ * 支配木を作り、行きがけ・帰りがけの番号で支配関係を答える（Cooper–Harvey–Kennedy）。
+ * 前任を持たない到達不能ノードも根として扱う。どの根からも届かない閉路は、
+ * 実行されないので、同じ実行単位のすべてのノードに支配されるとみなす。
+ */
+function computeDominance(
   units: readonly ExecutionUnit[],
   nodes: readonly MutableNode[],
-): ReadonlyMap<ControlFlowNode, ReadonlySet<ControlFlowNode>> {
-  const result = new Map<ControlFlowNode, Set<ControlFlowNode>>();
+): (first: ControlFlowNode, last: ControlFlowNode) => boolean {
+  interface TreePosition {
+    readonly enter: number;
+    readonly leave: number;
+  }
+  const positions = new Map<ControlFlowNode, TreePosition>();
+  const nodesByUnit = new Map<ExecutionUnit, MutableNode[]>();
+  nodes.forEach((node) => {
+    const unitNodes = nodesByUnit.get(node.unit);
+    if (unitNodes) unitNodes.push(node);
+    else nodesByUnit.set(node.unit, [node]);
+  });
+  let clock = 0;
   units.forEach((unit) => {
-    const unitNodes = nodes.filter((node) => node.unit === unit);
+    const unitNodes = nodesByUnit.get(unit) ?? [];
     const entry = unitNodes.find((node) => node.kind === "entry");
     if (!entry) return;
-    unitNodes.forEach((node) =>
-      result.set(node, new Set(node === entry ? [entry] : unitNodes)),
-    );
-    let changed = true;
-    while (changed) {
-      changed = false;
-      [...unitNodes].reverse().forEach((node) => {
-        if (node === entry) return;
-        const predecessors = node.predecessors.map((edge) => edge.from);
-        let next = new Set<ControlFlowNode>();
-        if (predecessors.length > 0) {
-          next = new Set(result.get(predecessors[0]) ?? []);
-          predecessors.slice(1).forEach((predecessor) => {
-            const set = result.get(predecessor) ?? new Set();
-            [...next].forEach((candidate) => {
-              if (!set.has(candidate)) next.delete(candidate);
-            });
-          });
+    const roots = [
+      entry,
+      ...unitNodes.filter(
+        (node) => node !== entry && node.predecessors.length === 0,
+      ),
+    ];
+
+    const postorder: ControlFlowNode[] = [];
+    const visited = new Set<ControlFlowNode>();
+    roots.forEach((root) => {
+      if (visited.has(root)) return;
+      visited.add(root);
+      const stack = [{ node: root as ControlFlowNode, next: 0 }];
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        const edge = top.node.successors.at(top.next++);
+        if (!edge) {
+          postorder.push(top.node);
+          stack.pop();
+        } else if (!visited.has(edge.to)) {
+          visited.add(edge.to);
+          stack.push({ node: edge.to, next: 0 });
         }
-        next.add(node);
-        const previous = result.get(node) ?? new Set();
-        if (
-          previous.size !== next.size ||
-          [...previous].some((item) => !next.has(item))
-        ) {
-          result.set(node, next);
+      }
+    });
+
+    // 0番は、すべての根の親になる仮想の根。
+    const order = postorder.reverse();
+    const numberOf = new Map(order.map((node, index) => [node, index + 1]));
+    const rootSet = new Set<ControlFlowNode>(roots);
+    const parent = new Array<number>(order.length + 1).fill(-1);
+    parent[0] = 0;
+    const common = (first: number, last: number): number => {
+      let left = first;
+      let right = last;
+      while (left !== right) {
+        while (left > right) left = parent[left];
+        while (right > left) right = parent[right];
+      }
+      return left;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      order.forEach((node, index) => {
+        let next = rootSet.has(node) ? 0 : -1;
+        if (next !== 0)
+          node.predecessors.forEach((edge) => {
+            const predecessor = numberOf.get(edge.from);
+            if (predecessor === undefined || parent[predecessor] === -1) return;
+            next = next === -1 ? predecessor : common(next, predecessor);
+          });
+        if (parent[index + 1] !== next) {
+          parent[index + 1] = next;
           changed = true;
         }
       });
     }
+
+    const children: number[][] = parent.map(() => []);
+    for (let index = 1; index < parent.length; index++)
+      children[parent[index]].push(index);
+    const stack = [{ index: 0, enter: clock++, next: 0 }];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const child = children[top.index].at(top.next++);
+      if (child !== undefined) {
+        stack.push({ index: child, enter: clock++, next: 0 });
+        continue;
+      }
+      stack.pop();
+      if (top.index > 0)
+        positions.set(order[top.index - 1], {
+          enter: top.enter,
+          leave: clock++,
+        });
+    }
   });
-  return result;
+  return (first, last) => {
+    if (first.unit !== last.unit) return false;
+    const lastPosition = positions.get(last);
+    if (!lastPosition) return true;
+    const firstPosition = positions.get(first);
+    return (
+      firstPosition !== undefined &&
+      firstPosition.enter <= lastPosition.enter &&
+      lastPosition.leave <= firstPosition.leave
+    );
+  };
 }
 
 export function childStatementBodies(

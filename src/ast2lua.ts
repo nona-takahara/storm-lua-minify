@@ -239,19 +239,43 @@ function whitespaceOf(...values: (string | SourceNode)[]): " " | "\n" {
   return "\n";
 }
 
+type Printed = string | SourceNode;
+
+/**
+ * 出力の端にあるトークンを返す。区切りの要否は境界の2トークンだけで決まるので、
+ * 木全体を文字列へ直さず、端の葉だけをたどる。
+ */
+function edgeToken(
+  printed: Printed | readonly Printed[],
+  edge: "first" | "last",
+): string {
+  if (typeof printed === "string") return printed;
+  const children: readonly Printed[] =
+    printed instanceof SourceNode
+      ? (printed.children)
+      : printed;
+  for (let offset = 0; offset < children.length; offset++) {
+    const child =
+      children[edge === "first" ? offset : children.length - 1 - offset];
+    const token = edgeToken(child, edge);
+    if (token !== "") return token;
+  }
+  return "";
+}
+
+function needsSeparator(
+  left: Printed | readonly Printed[],
+  right: Printed | readonly Printed[],
+): boolean {
+  return isNeedSeparator(edgeToken(left, "last"), edgeToken(right, "first"));
+}
+
 function addWithSeparator(
   val: SourceNode,
   adding: (string | SourceNode)[] | SourceNode | string,
   separator = whitespaceOf(val),
 ) {
-  if (
-    isNeedSeparator(
-      val.toString(),
-      wrapArray(adding)
-        .map((p) => p.toString())
-        .join(),
-    )
-  ) {
+  if (needsSeparator(val, adding)) {
     val.add(separator);
   }
   val.add(adding);
@@ -263,14 +287,7 @@ function prependWithSeparator(
   prepending: (string | SourceNode)[] | SourceNode | string,
   separator = whitespaceOf(val),
 ) {
-  if (
-    isNeedSeparator(
-      wrapArray(prepending)
-        .map((p) => p.toString())
-        .join(),
-      val.toString(),
-    )
-  ) {
+  if (needsSeparator(prepending, val)) {
     val.prepend(separator);
   }
   val.prepend(prepending);
@@ -282,7 +299,7 @@ function insertSeparator(
   b: string | SourceNode,
   separator = whitespaceOf(a, b),
 ) {
-  return isNeedSeparator(a.toString(), b.toString()) ? separator : undefined;
+  return needsSeparator(a, b) ? separator : undefined;
 }
 
 /**
@@ -292,9 +309,9 @@ function insertSeparator(
 function addStatement(
   result: SourceNode,
   statement: SourceNode,
-  startsWithParenthesis = statement.toString().startsWith("("),
+  startsWithParenthesis = edgeToken(statement, "first").startsWith("("),
 ) {
-  const before = result.toString();
+  const before = edgeToken(result, "last");
   if (
     startsWithParenthesis &&
     /[\w)\]}"']$/.test(before) &&
@@ -517,7 +534,11 @@ export class MinifyFile {
             "\n",
           ]);
         });
-      addStatement(result, statementNode, formatted.toString().startsWith("("));
+      addStatement(
+        result,
+        statementNode,
+        edgeToken(formatted, "first").startsWith("("),
+      );
     });
     return result;
   }
@@ -807,10 +828,6 @@ export class MinifyFile {
     }
   }
 
-  /*function joinStatements(a: string | SourceNode, b: string | SourceNode, separator = " ") {
-    return isNeedSeparator(a.toString(), b.toString()) ? a.toString() + separator + b.toString() : a.toString() + b.toString();
-}*/
-
   private formatExpression(
     expression: Parser.Expression,
     argOptions?: ExpressionOptoions,
@@ -1092,7 +1109,7 @@ export class MinifyFile {
   /** `t[...]`と`{[...]=}`のキー。`[[`が長い文字列の開始と読まれるのを防ぐ。 */
   private formatBracketedKey(key: Parser.Expression): (string | SourceNode)[] {
     const formatted = this.formatExpression(key);
-    return formatted.toString().startsWith("[")
+    return edgeToken(formatted, "first").startsWith("[")
       ? ["[ ", formatted, "]"]
       : ["[", formatted, "]"];
   }
