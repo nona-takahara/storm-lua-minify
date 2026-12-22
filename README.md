@@ -85,6 +85,31 @@ storm-lua-minify --no-optimizations --local-renaming script.lua
 storm-lua-minify --config storm-lua-minify.json --no-function-inlining script.lua
 ```
 
+#### 設定ファイルを作る
+
+`--init-stormworks`または`--init`を付けると、圧縮する代わりに、`storm-lua-minify.json`を作ります。
+
+```console
+storm-lua-minify --init-stormworks script.lua
+```
+
+| オプション          | 対象          | `runtime-profile` |
+| ------------------- | ------------- | ----------------- |
+| `--init-stormworks` | Stormworks    | `stormworks`      |
+| `--init`            | 通常のLua 5.3 | `lua53`           |
+
+作った設定ファイルでは`global-renaming`が有効です。`never-rename-globals`には、次の名前が順に入ります。
+
+1. `--init-stormworks`では、ゲームが使う名前（`onTick`、`onDraw`、`httpReply`、`g_savedata`など）。
+2. `script.lua`と`require`先で代入しているglobalの、残りの名前。
+
+このままでは、globalの名前は1つも変わりません。**2の中から、短くしてよい名前だけを消してください。**
+
+- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
+- ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
+- 同じ名前のファイルが既にあるときは、上書きせずにエラーになります。
+- あとから増やしたglobalは、設定ファイルに追加されません。別のプログラムからも使う名前なら、自分で一覧に加えてください。
+
 ### Stormworksのproperty呼び出し
 
 `runtimeProfile: "stormworks"` では、グローバルの `property` に対する各メソッド呼び出しの前に物理改行を入れます。`requiredWhitespace: " "` でも、同じテーブル・引数リスト・入れ子の式にある呼び出しを別行に置きます。メソッド名によらず適用し、`property` の自動的なグローバル別名化・名前短縮も抑止します。同名のローカル変数や仮引数は対象外です。入力に既にある別名経由の呼び出しを `property.method(...)` へ変換する機能ではありません。テーブルの末尾カンマは強制しません。
@@ -176,13 +201,13 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 
 `global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。代入せずに読むだけのglobalは短くしません。
 
-**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** このツールは、ゲームが使う名前の一覧を内蔵していません。次の名前は、必ず保護を指定してください。
+**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** 圧縮するときは、ゲームが使う名前かどうかを判定しません。次の名前は、必ず保護を指定してください。
 
 - ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）。
 - ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。
 - このツールで圧縮しない別のプログラムからも使う名前。
 
-コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
+`--init-stormworks`または`--init`を使うと、代入しているglobalの一覧から設定ファイルを作れます。自分で指定する場合、コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
 
 ```console
 storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua
