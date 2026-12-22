@@ -78,19 +78,19 @@ export const optimizationOptionDefinitions = [
     key: "constantExpressionEvaluation",
     name: "constant-expression-evaluation",
     parent: "constantOptimizations",
-    defaultValue: false,
+    defaultValue: true,
   },
   {
     key: "localConstantPropagation",
     name: "local-constant-propagation",
     parent: "constantOptimizations",
-    defaultValue: false,
+    defaultValue: true,
   },
   {
     key: "interproceduralConstantPropagation",
     name: "interprocedural-constant-propagation",
     parent: "constantOptimizations",
-    defaultValue: false,
+    defaultValue: true,
   },
   {
     key: "functionOptimizations",

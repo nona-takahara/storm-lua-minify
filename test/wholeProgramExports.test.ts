@@ -288,13 +288,13 @@ return exports
       `
 local exports={}
 local value=1
-function exports.used() local value=2 return value end
+function exports.used() local value={2} return value[1] end
 function exports.dead() return value end
 return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
     );
-    expect(result.code).toMatch(/local\s+value=2\s*return\s+value/);
+    expect(result.code).toMatch(/local\s+value=\{2\}\s*return\s+value\[1\]/);
     expect(result.code).not.toContain("value=1");
     expectLuaProjectOutput(result, "true\t2\n");
     expect(result.code).not.toContain("exports.dead");

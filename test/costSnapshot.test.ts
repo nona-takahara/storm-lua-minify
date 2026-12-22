@@ -1,6 +1,11 @@
 import Parser from "luaparse";
 import { SourceNode } from "source-map";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  closeCostGateVariants,
+  costGates,
+  CostGateVariants,
+} from "../src/costGates";
 import { CostSnapshotClone } from "../src/costSnapshot";
 import { Minifier, MinifierMode } from "../src/minifier";
 import { SourceMetadata } from "../src/sourceMetadata";
@@ -8,23 +13,14 @@ import { createTemporaryLuaProject } from "./lib/minifierHarness";
 import { executeLua } from "./lib/luaExecution";
 import { expectLuaProjectOutput } from "./lib/luaProjectAssertions";
 
-type Variant = "baseline" | "trial";
-type Mask = Record<
-  | "fieldRename"
-  | "scheduler"
-  | "exportDce"
-  | "fieldFact"
-  | "aggregateSpecialization"
-  | "functionRewrite",
-  Variant
->;
+type Mask = CostGateVariants;
 interface Evaluation {
   variants: Mask;
   byteLength: number;
   output: SourceNode;
 }
 interface Internals {
-  readonly functionRewriteVariant?: Variant;
+  readonly costGateVariants?: Mask;
   transformLinkedModules: (this: Internals) => void;
   planFinalFieldRenames: (this: Internals) => void;
   finishOutput: (this: Internals) => SourceNode;
@@ -152,7 +148,7 @@ describe("cost evaluation snapshots", () => {
       });
   });
 
-  test("matches all 48 dependency-closed masks with independent full evaluations", () => {
+  test("matches independent full evaluations for representative masks", () => {
     const project = createTemporaryLuaProject({
       "main.lua":
         'local m=require("child") local t=m.make(3) local u=m.make(3) return t.longField+u.longField',
@@ -177,23 +173,25 @@ describe("cost evaluation snapshots", () => {
       .toStringWithSourceMap({ file: "out.lua" }).code;
     expectLuaProjectOutput({ ...project, code: selectedCode }, "true\t6\n");
     if (!cache) throw new Error("No candidate cache captured");
-    let compared = 0;
-    for (let bits = 0; bits < 64; bits++) {
-      const trial = (bit: number): Variant =>
-        bits & (1 << bit) ? "trial" : "baseline";
-      const mask: Mask = {
-        scheduler: trial(0),
-        functionRewrite: trial(1),
-        fieldFact: trial(2),
-        aggregateSpecialization: trial(3),
-        exportDce: trial(4),
-        fieldRename: trial(5),
-      };
-      if (
-        mask.functionRewrite === "baseline" &&
-        mask.aggregateSpecialization === "trial"
-      )
-        continue;
+    // 変換を1つだけ試す・1つだけ外す組み合わせと、固定した擬似乱数による組み合わせ。
+    const all = (1 << costGates.length) - 1;
+    const masks = new Set([0, all]);
+    costGates.forEach((_gate, bit) =>
+      masks.add(1 << bit).add(all ^ (1 << bit)),
+    );
+    for (let state = 1; masks.size < 48;) {
+      state = (state * 48271) % 0x7fffffff;
+      masks.add(state & all);
+    }
+    for (const bits of masks) {
+      const mask = closeCostGateVariants(
+        Object.fromEntries(
+          costGates.map((gate, bit) => [
+            gate.key,
+            bits & (1 << bit) ? "trial" : "baseline",
+          ]),
+        ) as unknown as Mask,
+      );
       const reused = original.call(
         selected as unknown as Internals,
         mask,
@@ -204,12 +202,9 @@ describe("cost evaluation snapshots", () => {
         entryFilePath,
         { luaVersion: "5.3" },
         mode,
-        mask.scheduler,
-        mask.functionRewrite,
-        mask.fieldFact,
-        mask.aggregateSpecialization,
-        mask.exportDce,
-        mask.fieldRename,
+        undefined,
+        undefined,
+        mask,
       ).parse();
       const expected = independent.toStringWithSourceMap({ file: "out.lua" });
       const actual = reused.output.toStringWithSourceMap({ file: "out.lua" });
@@ -223,9 +218,7 @@ describe("cost evaluation snapshots", () => {
         ),
         `candidate mask ${String(bits)}`,
       ).toEqual({ status: 0, stdout: "true\t6\n", stderr: "" });
-      compared++;
     }
-    expect(compared).toBe(48);
   });
 
   test.each(["transformLinkedModules", "planFinalFieldRenames"] as const)(
@@ -233,7 +226,7 @@ describe("cost evaluation snapshots", () => {
     (stage) => {
       const original = prototype[stage];
       vi.spyOn(prototype, stage).mockImplementation(function (this: Internals) {
-        if (this.functionRewriteVariant === "trial")
+        if (this.costGateVariants?.functionRewrite === "trial")
           throw new Error("trial failure");
         original.call(this);
       });

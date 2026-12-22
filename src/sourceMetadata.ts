@@ -446,11 +446,18 @@ export class SourceMetadata {
     }
   }
 
+  /** 文を取り除く。文に付いていた`--#`コメントは、出力に残すため次の文へ移す。 */
   removeStatement(
     statement: Parser.Statement,
     nextStatement?: Parser.Statement,
   ): void {
-    const detached = this.detachedBefore.get(statement) ?? [];
+    const detached = [
+      ...(this.detachedBefore.get(statement) ?? []),
+      ...[
+        ...(this.before.get(statement) ?? []),
+        ...(this.trailing.get(statement) ?? []),
+      ].filter(isPreservedComment),
+    ];
     if (detached.length === 0) return;
     if (nextStatement) {
       this.detachedBefore.set(nextStatement, [
