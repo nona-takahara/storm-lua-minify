@@ -20,12 +20,20 @@ import {
   Symbol as LocalSymbol,
 } from "./resolver";
 import { assignNames, NameAssignment } from "./renamer";
-import { LinkedModule, LinkedProgram, REQUIRE_PARAMETERS } from "./programWalk";
 import {
+  findSameVariables,
+  LinkedModule,
+  LinkedProgram,
+  REQUIRE_PARAMETERS,
+} from "./programWalk";
+import {
+  collectGlobalsUsedAsValue,
   collectProgramWrittenGlobals,
   collectRenameableGlobals,
   dynamicGlobalAccess,
 } from "./globalRename";
+import { inlineLocals, InlineLocalsOptions } from "./inlineLocals";
+import { simplifyBlocks } from "./simplifyBlocks";
 import { STANDARD_GLOBALS } from "./runtimeGlobals";
 import {
   AliasKind,
@@ -205,6 +213,8 @@ export class Minifier {
   private names?: NameAssignment;
   /** 先頭にまとめて宣言する別名。名前と一緒に決める。 */
   private aliasPlan?: AliasPlan;
+  private sameVariablesForOutput:
+    ReadonlyMap<LocalSymbol, LocalSymbol> | undefined;
   private readonly moduleMetadata = new Map<string, SourceMetadata>();
   private readonly diagnosticCollector?: OptimizationDiagnosticCollector;
   /** 候補として作られたとき、どの変換を試すか。`undefined`なら候補を選ぶ側。 */
@@ -593,6 +603,7 @@ export class Minifier {
     this.progress?.tick();
     this.progress?.startStep("Remove unused code");
     this.removeUnusedAll();
+    this.simplifyStatementsAll();
     this.reenterTransforms(
       this.linkOrder.filter(
         (name) => initialResolves.get(name) !== this.moduleResolve.get(name),
@@ -1170,7 +1181,8 @@ export class Minifier {
         const rewritten = this.rewriteFunctionsInModule(moduleName);
         const folded = this.foldConstantsAll([moduleName]).size > 0;
         const removed = this.removeUnusedAll([moduleName]).size > 0;
-        if (rewritten || folded || removed) {
+        const simplified = this.simplifyStatementsAll([moduleName]).size > 0;
+        if (rewritten || folded || removed || simplified) {
           dirty.add(moduleName);
         }
       }
@@ -1476,7 +1488,45 @@ export class Minifier {
         ? this.wrappedModuleNames()
         : undefined,
       moduleOf: (moduleName) => this.linkedModule(moduleName),
+      sameVariables: this.sameVariables(),
     };
+  }
+
+  /** 展開したモジュールの戻り値を受け取るだけの変数。`local f=M`の`f`と`M`。 */
+  private sameVariables(): ReadonlyMap<LocalSymbol, LocalSymbol> | undefined {
+    if (
+      this.mode.requireWrapper ||
+      !this.mode.localInlining ||
+      !this.mode.localRenaming ||
+      !this.lifetimeChangesAllowed()
+    )
+      return undefined;
+    const modules = new Map(
+      this.linkOrder.map((name) => [name, this.linkedModule(name)]),
+    );
+    const metadataOf = new Map<LocalSymbol, SourceMetadata>();
+    modules.forEach(({ resolved }, name) => {
+      const metadata = this.getSourceMetadata(name);
+      resolved.symbols.forEach((symbol) => metadataOf.set(symbol, metadata));
+    });
+    return findSameVariables(modules, (symbol) => {
+      const annotations = metadataOf
+        .get(symbol)
+        ?.annotationsOfIdentifier(symbol.declaration);
+      return (
+        symbol.name !== "_ENV" && !annotations?.keep && !annotations?.keepName
+      );
+    });
+  }
+
+  /** この変数の宣言を出力しなくてよいか。 */
+  isSameVariable(variable: Parser.Identifier): boolean {
+    const symbol = [...this.moduleResolve.values()]
+      .map((resolved) => resolved.symbolOf(variable))
+      .find((found) => found !== undefined);
+    return (
+      symbol !== undefined && this.sameVariablesForOutput?.has(symbol) === true
+    );
   }
 
   private linkedModule(moduleName: string): LinkedModule {
@@ -1575,6 +1625,7 @@ export class Minifier {
     const { plan, names } = chooseAliases(this.aliasPlanner(), (aliases) =>
       this.assignProgramNames(aliases),
     );
+    this.sameVariablesForOutput = this.sameVariables();
     this.aliasPlan = plan;
     this.names = names;
     plan?.kinds.forEach((kind) => this.effectiveGates.add(`${kind}Alias`));
@@ -1820,6 +1871,62 @@ export class Minifier {
       this.progress?.tick();
     });
     return changedModules;
+  }
+
+  /** 一度だけ使うlocalと、書かなくてよいキーワードを減らす。 */
+  private simplifyStatementsAll(
+    moduleNames: readonly string[] = this.linkOrder,
+  ): Set<string> {
+    const lifetimesCanChange = this.lifetimeChangesAllowed();
+    const inlines = this.mode.localInlining && lifetimesCanChange;
+    const changedModules = new Set<string>();
+    if (!inlines && !this.mode.blockSimplification) return changedModules;
+    const stability = inlines ? this.globalStability() : undefined;
+    moduleNames.forEach((moduleName) => {
+      const { ast } = this.linkedModule(moduleName);
+      const metadata = this.getSourceMetadata(moduleName);
+      const passes = this.passesFor(moduleName);
+      const generationBefore = passes.astGeneration;
+      if (this.mode.blockSimplification)
+        passes.runUntilStable("simplify-blocks", (resolved) => {
+          const changed = simplifyBlocks(ast, resolved, metadata, {
+            canExtendLocals: this.mode.localRenaming && lifetimesCanChange,
+          });
+          return { changed, invalidatesResolve: changed };
+        });
+      if (stability)
+        passes.runUntilStable("inline-locals", (resolved) => {
+          const changed = inlineLocals(ast, resolved, metadata, stability);
+          return { changed, invalidatesResolve: changed };
+        });
+      if (passes.astGeneration > generationBefore)
+        changedModules.add(moduleName);
+    });
+    return changedModules;
+  }
+
+  /** 実行中に差し替わらないグローバルと、中の関数も差し替わらないテーブルを調べる。 */
+  private globalStability(): InlineLocalsOptions {
+    const resolves = [...this.moduleResolve.values()];
+    const canChange =
+      dynamicGlobalAccess(resolves, this.mode.runtimeProfile) !== "none";
+    const written = collectProgramWrittenGlobals(this.moduleResolve);
+    const isStableGlobal = (name: string) => !canChange && !written.has(name);
+    const usedAsValue = new Set<string>();
+    if (this.mode.runtimeProfile === "stormworks")
+      this.moduleAST.forEach((ast, moduleName) => {
+        const { resolved } = this.linkedModule(moduleName);
+        collectGlobalsUsedAsValue(ast, resolved).forEach((name) =>
+          usedAsValue.add(name),
+        );
+      });
+    return {
+      isStableGlobal,
+      isStableLibrary: (name) =>
+        this.mode.runtimeProfile === "stormworks" &&
+        isStableGlobal(name) &&
+        !usedAsValue.has(name),
+    };
   }
 
   private removeUnusedAll(

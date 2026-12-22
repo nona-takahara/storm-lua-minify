@@ -22,6 +22,7 @@ describe("transactional final-output selection", () => {
       source,
       {
         requireWrapper: false,
+        localInlining: false,
         runtimeProfile: "stormworks",
         collectOptimizationDiagnostics: true,
       },
@@ -66,6 +67,7 @@ use(run)
 `;
     const selected = minifyTemporaryLuaSource(source, {
       requireWrapper: false,
+      localInlining: false,
       runtimeProfile: "stormworks",
       optimizations: false,
       identifierOptimizations: true,

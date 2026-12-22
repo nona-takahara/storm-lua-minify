@@ -11,6 +11,7 @@ use(second)
 `;
 
 const BASE_MODE = {
+  localInlining: false,
   requireWrapper: false,
   localDeclarationMerging: false,
   localDeclarationHoisting: false,

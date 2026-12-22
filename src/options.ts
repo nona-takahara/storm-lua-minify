@@ -83,6 +83,18 @@ export const optimizationOptionDefinitions = [
     defaultValue: true,
   },
   {
+    key: "localInlining",
+    name: "local-inlining",
+    parent: "statementOptimizations",
+    defaultValue: true,
+  },
+  {
+    key: "blockSimplification",
+    name: "block-simplification",
+    parent: "statementOptimizations",
+    defaultValue: true,
+  },
+  {
     key: "constantOptimizations",
     name: "constant-optimizations",
     parent: "optimizations",

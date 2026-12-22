@@ -12,6 +12,8 @@ function minifyExact(source: string, mode: MinifierMode): string {
 
 function minify(source: string, mode: Partial<MinifierMode> = {}): string {
   return minifyExact(source, {
+    // 一度だけ使うlocalも残して、調べたいpassだけの効果を見る。
+    localInlining: false,
     requireWrapper: false,
     runtimeProfile: "stormworks",
     ...mode,

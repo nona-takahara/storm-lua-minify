@@ -153,6 +153,8 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `local-declaration-hoisting`           | ON                               | local宣言を移動してまとめやすくします                                   |
 | `table-read-merging`                   | ON                               | tableを読み取るlocal宣言をまとめます                                    |
 | `field-sensitive-table-effects`        | ON                               | tableへの書き込みの影響をfield単位で判定します                          |
+| `local-inlining`                       | ON                               | 一度しか参照しないlocalをインライン展開します                           |
+| `block-simplification`                 | ON                               | デッドコードや、不要な`do ... end`、`return`を取り除きます              |
 | `constant-expression-evaluation`       | ON                               | 定数だけの式を、短くなるときだけ事前に計算します                        |
 | `local-constant-propagation`           | ON                               | 再代入されないlocalの定数を参照先へ伝えます                             |
 | `interprocedural-constant-propagation` | ON                               | 関数の呼び出しを越えて定数を伝えます                                    |
@@ -195,16 +197,16 @@ storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-g
 
 機能グループのスイッチを設定すると、個別スイッチをまとめてオンオフします。
 
-| 機能グループ               | 個別スイッチ                                                                                                                        |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `optimizations`            | 以下の全機能グループ（他の機能グループ設定の方が優先されます）                                                                      |
-| `identifier-optimizations` | `local-renaming`, `local-name-reuse`, `global-renaming`, `field-renaming`, `global-aliasing`, `member-aliasing`, `literal-aliasing` |
-| `statement-optimizations`  | `local-declaration-merging`, `local-declaration-hoisting`, `table-read-merging`, `field-sensitive-table-effects`                    |
-| `constant-optimizations`   | `constant-expression-evaluation`, `local-constant-propagation`, `interprocedural-constant-propagation`                              |
-| `function-optimizations`   | `parameter-pruning`, `function-inlining`, `function-specialization`                                                                 |
-| `object-optimizations`     | `field-value-propagation`                                                                                                           |
-| `dead-code-optimizations`  | `unused-code-removal`, `unused-export-removal`                                                                                      |
-| `unused-code-removal`      | `unused-local-removal`, `unused-function-removal`, `unused-field-initializer-removal`                                               |
+| 機能グループ               | 個別スイッチ                                                                                                                                               |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `optimizations`            | 以下の全機能グループ（他の機能グループ設定の方が優先されます）                                                                                             |
+| `identifier-optimizations` | `local-renaming`, `local-name-reuse`, `global-renaming`, `field-renaming`, `global-aliasing`, `member-aliasing`, `literal-aliasing`                        |
+| `statement-optimizations`  | `local-declaration-merging`, `local-declaration-hoisting`, `table-read-merging`, `field-sensitive-table-effects`, `local-inlining`, `block-simplification` |
+| `constant-optimizations`   | `constant-expression-evaluation`, `local-constant-propagation`, `interprocedural-constant-propagation`                                                     |
+| `function-optimizations`   | `parameter-pruning`, `function-inlining`, `function-specialization`                                                                                        |
+| `object-optimizations`     | `field-value-propagation`                                                                                                                                  |
+| `dead-code-optimizations`  | `unused-code-removal`, `unused-export-removal`                                                                                                             |
+| `unused-code-removal`      | `unused-local-removal`, `unused-function-removal`, `unused-field-initializer-removal`                                                                      |
 
 ## Source Map
 

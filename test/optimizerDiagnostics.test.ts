@@ -77,6 +77,7 @@ describe("optimization diagnostics", () => {
         source,
         {
           requireWrapper: false,
+          localInlining: false,
           runtimeProfile: "stormworks",
           collectOptimizationDiagnostics: true,
         },
@@ -91,6 +92,7 @@ describe("optimization diagnostics", () => {
       fixtures[0],
       {
         requireWrapper: false,
+        localInlining: false,
         runtimeProfile: "lua53",
         allowIntrospectionChanges: true,
         collectOptimizationDiagnostics: true,

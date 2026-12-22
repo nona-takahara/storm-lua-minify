@@ -212,6 +212,7 @@ export function analyzeWholeProgramFields(
           value &&
           variable.type === "MemberExpression" &&
           variable.base.type === "Identifier" &&
+          calls[0].returnedSymbol !== undefined &&
           module.resolved.symbolOf(variable.base) === calls[0].returnedSymbol
         ) {
           writes.push({

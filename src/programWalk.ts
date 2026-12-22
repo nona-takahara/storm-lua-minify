@@ -1,8 +1,14 @@
 import Parser from "luaparse";
 import { Chunk } from "./ast2lua";
 import { matchModuleCall } from "./linker";
+import { walkBlockDeep } from "./astWalk";
 import { buildRequireWrapperAst } from "./generatedAst";
-import { ResolveResult, resolveScopes, Symbol } from "./resolver";
+import {
+  collectWrittenSymbols,
+  ResolveResult,
+  resolveScopes,
+  Symbol,
+} from "./resolver";
 
 export interface LinkedModule {
   readonly ast: Chunk;
@@ -15,6 +21,11 @@ export interface LinkedProgram {
   /** `require`関数の中に、1つずつ関数で包んで置くモジュール。展開する場合は`undefined`。 */
   readonly wrappedModules?: readonly string[];
   moduleOf(moduleName: string): LinkedModule;
+  /**
+   * `local f=require("m")`で、`m`が`return M`で終わるとき、`f`から`M`への対応。
+   * 展開すると`local f=M`になるので、この文を出力せず、`f`の代わりに`M`を使う。
+   */
+  readonly sameVariables?: ReadonlyMap<Symbol, Symbol>;
   /** プログラムの先頭に置き、全モジュールから見える宣言。 */
   readonly prelude?: LinkedModule;
   /** 式の代わりに出力する、`prelude`の変数。 */
@@ -72,6 +83,66 @@ export function finalReturnOf(body: readonly Parser.Statement[]) {
     !containsReturn(body.slice(0, -1))
     ? last
     : undefined;
+}
+
+/** `LinkedProgram.sameVariables`を求める。どちらの変数も、再代入しないものに限る。 */
+export function findSameVariables(
+  modules: ReadonlyMap<string, LinkedModule>,
+  canJoin: (symbol: Symbol) => boolean,
+): Map<Symbol, Symbol> {
+  const written = new Set<Symbol>();
+  const requireCounts = new Map<string, number>();
+  const candidates: { variable: Symbol; moduleName: string }[] = [];
+  modules.forEach(({ ast, resolved }) => {
+    collectWrittenSymbols(ast.body, resolved).forEach((symbol) =>
+      written.add(symbol),
+    );
+    walkBlockDeep(ast.body, {
+      onStatement: (statement) => {
+        if (
+          statement.type !== "LocalStatement" ||
+          statement.variables.length !== 1 ||
+          statement.init.length !== 1
+        )
+          return;
+        const variable = resolved.symbolOf(statement.variables[0]);
+        const call = matchModuleCall(statement.init[0]);
+        if (variable && call?.kind === "require")
+          candidates.push({ variable, moduleName: call.moduleName });
+      },
+      onExpression: (expression) => {
+        const call = matchModuleCall(expression);
+        if (call)
+          requireCounts.set(
+            call.moduleName,
+            (requireCounts.get(call.moduleName) ?? 0) + 1,
+          );
+      },
+    });
+  });
+  const same = new Map<Symbol, Symbol>();
+  candidates.forEach(({ variable, moduleName }) => {
+    // 2回展開すると、`M`も2つになる。
+    if (requireCounts.get(moduleName) !== 1) return;
+    const module = modules.get(moduleName);
+    const value = module && finalReturnOf(module.ast.body)?.arguments[0];
+    if (value?.type !== "Identifier") return;
+    const source = module?.resolved.symbolOf(value);
+    if (
+      source &&
+      [variable, source].every(
+        (symbol) => !written.has(symbol) && canJoin(symbol),
+      )
+    )
+      same.set(variable, source);
+  });
+  // `M`自身も`require`の結果なら、元の変数までたどる。
+  same.forEach((source, variable) => {
+    let root = source;
+    for (let next = same.get(root); next; next = same.get(root)) root = next;
+    same.set(variable, root);
+  });
+  return same;
 }
 
 /** 捨てても動作が変わらない式か。計算の失敗も動作とみなす。 */
@@ -158,8 +229,11 @@ export function walkProgram(
       if (symbol) visitor.declare(symbol, identifier);
     };
     const reference = (identifier: Parser.Identifier) => {
+      const symbol = resolved.symbolOf(identifier);
       visitor.reference(
-        resolved.symbolOf(identifier) ?? identifier.name,
+        symbol
+          ? (program.sameVariables?.get(symbol) ?? symbol)
+          : identifier.name,
         identifier,
       );
     };
@@ -213,6 +287,8 @@ export function walkProgram(
       switch (node.type) {
         case "LocalStatement": {
           const finalExpression = splicedRequire(node);
+          const symbol = resolved.symbolOf(node.variables[0]);
+          if (symbol && program.sameVariables?.has(symbol)) return;
           if (finalExpression) finalExpression();
           else expressions(node.init);
           node.variables.forEach(declare);
