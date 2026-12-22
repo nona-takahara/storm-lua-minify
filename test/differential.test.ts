@@ -31,6 +31,16 @@ describe("randomly generated programs", () => {
   );
 });
 
+describe("a number followed by a name", () => {
+  test.each(["x", "X", "e", "a", "p", "z"])("0 then %s", (name) => {
+    const source = `local ${name}=5 ${name}=0 ${name}=${name}+1 out(${name})`;
+    const { code } = minifyTemporaryLuaSource(source, { optimizations: false });
+    expect(findDifferences([{ label: name, source, output: code }])).toEqual(
+      [],
+    );
+  });
+});
+
 describe("function bodies placed at a statement call", () => {
   test.each([
     [

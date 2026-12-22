@@ -173,6 +173,8 @@ function isNeedSeparator(left: string, right: string): boolean {
   const next = right.charAt(0);
   // 数値の続きとして読まれる文字だけを離す。Lua 5.3は、指数・16進数字・小数点が
   // 続く限り1つの数値として読むので、`1then`や`1or`には区切りが要らない。
+  // `0`の直後の`x`は、16進数の始まりになる。
+  if (left === "0" && /[xX]/.test(next)) return true;
   if (/^\.?[0-9]/.test(left))
     return (/^0[xX]/.test(left) ? /[0-9a-fA-F.pP]/ : /[0-9a-fA-F.]/).test(next);
   if (/[A-Za-z0-9_]$/.test(left)) return /[A-Za-z0-9_]/.test(next);
