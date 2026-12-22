@@ -244,7 +244,7 @@ storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-g
 
 ### sourceMappingURLアノテーションの出力形式
 
-出力される `.min.lua` の末尾に付く `sourceMappingURL` アノテーションの書式は、3種類から選べます。
+出力される `.min.lua` の末尾に付く `sourceMappingURL` アノテーションは、次の4種類から選べます。
 
 [本ツール作者による紹介記事](https://nonasaba.net/blog/entry16.html)で紹介したツールでは、Luaコードとしての有効性を保ちながら認識させるには`legacy`を使う必要があるため、非標準動作を既定としています。
 
@@ -253,6 +253,7 @@ storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-g
 | `legacy`（既定）             | 複数行の `--[[`〜`]]` ブロックコメント | 従来形式                                          |
 | `line`                       | 単一行の `--` ラインコメント           | 有効なLuaのままSource Map仕様の最終行規則を満たす |
 | `strict`                     | Luaコメントで包まないマーカー文字列    | 最終行は有効なLua文ではなくなる                   |
+| `none`                       | 出力しない                             | 最も短い。`.lua.map`は変わらず出力する            |
 
 # 開発者向けガイド
 

@@ -333,3 +333,25 @@ describe("creating a configuration file", () => {
       ).toBe("keep");
   });
 });
+
+test.each([
+  ["option", ["--source-mapping-url-style", "none"], "line"],
+  ["configuration file", [], "none"],
+])("omits sourceMappingURL when none is set by %s", (_, args, configured) => {
+  const project = createTemporaryLuaProject({
+    "main.lua": "print(42)",
+    "settings.json": JSON.stringify({ "source-mapping-url-style": configured }),
+  });
+  const result = runCli(project.directory, [
+    ...["--config", "settings.json", "--no-progress"],
+    ...args,
+    "main.lua",
+  ]);
+  expect(result.status, result.stderr).toBe(0);
+  const read = (name: string) =>
+    fs.readFileSync(path.join(project.directory, name), "utf8");
+  expect(read("main.min.lua")).toBe("print(42)");
+  expect(JSON.parse(read("main.lua.map"))).toMatchObject({
+    file: "main.min.lua",
+  });
+});

@@ -1,5 +1,6 @@
 import { Command, Option } from "commander";
 import { optimizationOptionDefinitions } from "./options";
+import { SOURCE_MAPPING_URL_STYLES } from "./output";
 
 function addBooleanSwitch(
   command: Command,
@@ -68,9 +69,9 @@ export function createCliProgram(): Command {
     .addOption(
       new Option(
         "--source-mapping-url-style <style>",
-        "sourceMappingURL output style",
+        "sourceMappingURL output style (none omits it)",
       )
-        .choices(["legacy", "line", "strict"])
+        .choices(SOURCE_MAPPING_URL_STYLES)
         .default(undefined),
     );
 
