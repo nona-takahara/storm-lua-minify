@@ -114,6 +114,13 @@ export const costGates = [
       mode.functionSpecialization && lifetimeChangesAllowed(mode),
   },
   {
+    key: "repeatedInline",
+    label: "repeated function inlining",
+    pass: "repeated-function-inlining-final-cost",
+    stage: "optimize",
+    enabled: (mode) => mode.functionInlining && lifetimeChangesAllowed(mode),
+  },
+  {
     key: "functionRewrite",
     label: "function rewrites",
     pass: "function-rewrite-final-cost",
@@ -138,7 +145,11 @@ export function closeCostGateVariants(
   variants: CostGateVariants,
 ): CostGateVariants {
   return variants.functionRewrite === "baseline"
-    ? { ...variants, aggregateSpecialization: "baseline" }
+    ? {
+        ...variants,
+        aggregateSpecialization: "baseline",
+        repeatedInline: "baseline",
+      }
     : variants;
 }
 

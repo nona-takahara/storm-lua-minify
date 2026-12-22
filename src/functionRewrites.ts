@@ -1,6 +1,6 @@
 import Parser from "luaparse";
 import { CallGraphAnalysis, CallSite, Callable } from "./callGraph";
-import { walkExpression, walkStatement } from "./astWalk";
+import { walkBlockDeep } from "./astWalk";
 import { InterproceduralAnalysis } from "./interproceduralAnalysis";
 import { ResolveResult, Scope, Symbol } from "./resolver";
 import { SourceMetadata } from "./sourceMetadata";
@@ -24,13 +24,9 @@ export interface StatementInlineRewriteResult {
 
 export interface BoundStatementInlineOptions {
   readonly maxIntroducedLocalsAt: (statement: Parser.Statement) => number;
+  /** 本体のlocalが、呼び出した文より後からも見えるようになってよいか。 */
+  readonly canExtendLocals?: boolean;
 }
-
-type PrimitiveLiteral =
-  | Parser.StringLiteral
-  | Parser.NumericLiteral
-  | Parser.BooleanLiteral
-  | Parser.NilLiteral;
 
 /**
  * Remove only the trailing, identifier parameters proven unused by Resolve.
@@ -84,287 +80,6 @@ export function pruneTrailingUnusedParameters(
   };
 }
 
-function overwriteExpression(
-  target: Parser.Expression,
-  replacement: Parser.Expression,
-): void {
-  // Visitors dispatch exclusively on `type`; fields from the former node are
-  // inert after this assignment and do not need an unsafe dynamic deletion.
-  Object.assign(target, replacement);
-}
-
-function isClosedInlineExpression(
-  expression: Parser.Expression,
-  resolved: ResolveResult,
-): boolean {
-  let closed = true;
-  walkExpression(expression, {
-    onIdentifierReference: (identifier) => {
-      if (resolved.symbolOf(identifier)) closed = false;
-    },
-    onFunction: () => {
-      closed = false;
-    },
-  });
-  return closed;
-}
-
-function primitiveLiteral(
-  expression: Parser.Expression | undefined,
-): PrimitiveLiteral | undefined {
-  if (!expression) return { type: "NilLiteral", value: null, raw: "nil" };
-  switch (expression.type) {
-    case "StringLiteral":
-    case "NumericLiteral":
-    case "BooleanLiteral":
-    case "NilLiteral":
-      return expression;
-    default:
-      return undefined;
-  }
-}
-
-function substituteParameters(
-  expression: Parser.Expression,
-  replacements: ReadonlyMap<string, PrimitiveLiteral>,
-): Parser.Expression {
-  const clone = cloneWithFunctionOrigins(expression);
-  const substitute = (
-    original: Parser.Expression,
-    copied: Parser.Expression,
-  ): void => {
-    if (original.type !== copied.type)
-      throw new Error("Cloned expression changed node type");
-    switch (original.type) {
-      case "Identifier": {
-        const replacement = replacements.get(original.name);
-        if (replacement)
-          overwriteExpression(copied, cloneWithFunctionOrigins(replacement));
-        return;
-      }
-      case "StringLiteral":
-      case "NumericLiteral":
-      case "BooleanLiteral":
-      case "NilLiteral":
-      case "VarargLiteral":
-        return;
-      case "LogicalExpression":
-      case "BinaryExpression": {
-        const binary = copied as Parser.BinaryExpression;
-        substitute(original.left, binary.left);
-        substitute(original.right, binary.right);
-        return;
-      }
-      case "UnaryExpression":
-        substitute(
-          original.argument,
-          (copied as Parser.UnaryExpression).argument,
-        );
-        return;
-      case "CallExpression": {
-        const call = copied as Parser.CallExpression;
-        substitute(original.base, call.base);
-        original.arguments.forEach((argument, index) => {
-          substitute(argument, call.arguments[index]);
-        });
-        return;
-      }
-      case "TableCallExpression": {
-        const call = copied as Parser.TableCallExpression;
-        substitute(original.base, call.base);
-        substitute(original.arguments, call.arguments);
-        return;
-      }
-      case "StringCallExpression": {
-        const call = copied as Parser.StringCallExpression;
-        substitute(original.base, call.base);
-        substitute(original.argument, call.argument);
-        return;
-      }
-      case "IndexExpression": {
-        const index = copied as Parser.IndexExpression;
-        substitute(original.base, index.base);
-        substitute(original.index, index.index);
-        return;
-      }
-      case "MemberExpression":
-        substitute(original.base, (copied as Parser.MemberExpression).base);
-        return;
-      case "TableConstructorExpression": {
-        const table = copied as Parser.TableConstructorExpression;
-        original.fields.forEach((field, index) => {
-          const copiedField = table.fields[index];
-          if (field.type === "TableKey") {
-            if (copiedField.type !== "TableKey")
-              throw new Error("Cloned table field changed node type");
-            substitute(field.key, copiedField.key);
-          }
-          substitute(field.value, copiedField.value);
-        });
-        return;
-      }
-      case "FunctionDeclaration":
-        throw new Error("Nested functions are not substitutable");
-    }
-  };
-  substitute(expression, clone);
-  return clone;
-}
-
-function onlyParametersOrGlobals(
-  expression: Parser.Expression,
-  resolved: ResolveResult,
-  parameterNames: ReadonlySet<string>,
-): boolean {
-  let safe = true;
-  walkExpression(expression, {
-    onIdentifierReference: (identifier) => {
-      const symbol = resolved.symbolOf(identifier);
-      if (symbol && !parameterNames.has(symbol.name)) safe = false;
-    },
-    onFunction: () => {
-      safe = false;
-    },
-  });
-  return safe;
-}
-
-/** 計算式だけの文はLuaに書けないため、文として呼ぶ場所へは呼び出し式しか置けない。 */
-function canStandAtCallSite(
-  expression: Parser.Expression,
-  site: CallSite,
-): boolean {
-  return (
-    site.owner.type !== "CallStatement" ||
-    site.owner.expression !== site.call ||
-    expression.type === "CallExpression" ||
-    expression.type === "TableCallExpression" ||
-    expression.type === "StringCallExpression"
-  );
-}
-
-/**
- * Inline the first deliberately narrow class whose binding proof is complete:
- * a zero-argument, single-use local function returning one closed expression.
- * Closed means every identifier is global; local/upvalue references wait for
- * symbol-level alpha conversion instead of being guessed from their spelling.
- */
-export function inlineClosedSingleUseFunctions(
-  analysis: InterproceduralAnalysis,
-  resolved: ResolveResult,
-  metadata: SourceMetadata,
-): InlineRewriteResult {
-  let inlinedFunctions = 0;
-
-  analysis.callGraph.functions.forEach((callable) => {
-    const declaration = callable.declaration;
-    const symbol = callable.symbol;
-    if (
-      !symbol ||
-      !declaration.isLocal ||
-      declaration.parameters.length !== 0 ||
-      declaration.body.length !== 1 ||
-      symbol.references.length !== 1 ||
-      metadata.annotationsOf(declaration).keep
-    )
-      return;
-
-    const returned = declaration.body[0];
-    if (returned.type !== "ReturnStatement" || returned.arguments.length !== 1)
-      return;
-    const expression = returned.arguments[0];
-    if (!isClosedInlineExpression(expression, resolved)) return;
-
-    const site = analysis.callGraph.calls.find(
-      (candidate) =>
-        !candidate.hasUnknownTarget &&
-        candidate.targets.size === 1 &&
-        candidate.targets.has(callable) &&
-        candidate.call.type === "CallExpression" &&
-        candidate.call.arguments.length === 0 &&
-        candidate.call.base === symbol.references[0],
-    );
-    if (!site || !canStandAtCallSite(expression, site)) return;
-
-    // structuredClone retains loc/range on every copied node, so the inlined
-    // expression maps to the function body/return origin rather than call-site text.
-    overwriteExpression(site.call, cloneWithFunctionOrigins(expression));
-    inlinedFunctions++;
-  });
-
-  return { changed: inlinedFunctions > 0, inlinedFunctions };
-}
-
-/** Inline a single-return function when every actual is an immutable literal. */
-export function inlineLiteralArgumentFunctions(
-  analysis: InterproceduralAnalysis,
-  resolved: ResolveResult,
-  metadata: SourceMetadata,
-): InlineRewriteResult {
-  let inlinedFunctions = 0;
-
-  analysis.callGraph.functions.forEach((callable) => {
-    const declaration = callable.declaration;
-    const symbol = callable.symbol;
-    if (
-      !symbol ||
-      !declaration.isLocal ||
-      declaration.parameters.length === 0 ||
-      declaration.parameters.some(
-        (parameter) => parameter.type !== "Identifier",
-      ) ||
-      declaration.body.length !== 1 ||
-      symbol.references.length !== 1 ||
-      metadata.annotationsOf(declaration).keep
-    )
-      return;
-    const returned = declaration.body[0];
-    if (returned.type !== "ReturnStatement" || returned.arguments.length !== 1)
-      return;
-
-    const site = analysis.callGraph.calls.find(
-      (candidate) =>
-        !candidate.hasUnknownTarget &&
-        candidate.targets.size === 1 &&
-        candidate.targets.has(callable) &&
-        candidate.call.type === "CallExpression" &&
-        candidate.call.arguments.length <= declaration.parameters.length &&
-        candidate.call.base === symbol.references[0],
-    );
-    if (
-      !site ||
-      site.call.type !== "CallExpression" ||
-      !canStandAtCallSite(returned.arguments[0], site)
-    )
-      return;
-
-    const replacements = new Map<string, PrimitiveLiteral>();
-    for (let index = 0; index < declaration.parameters.length; index++) {
-      const parameter = declaration.parameters[index];
-      if (parameter.type !== "Identifier") return;
-      const actual = primitiveLiteral(site.call.arguments[index]);
-      if (!actual) return;
-      replacements.set(parameter.name, actual);
-    }
-    if (
-      !onlyParametersOrGlobals(
-        returned.arguments[0],
-        resolved,
-        new Set(replacements.keys()),
-      )
-    )
-      return;
-
-    overwriteExpression(
-      site.call,
-      substituteParameters(returned.arguments[0], replacements),
-    );
-    inlinedFunctions++;
-  });
-
-  return { changed: inlinedFunctions > 0, inlinedFunctions };
-}
-
 function statementChildren(statement: Parser.Statement): Parser.Statement[][] {
   switch (statement.type) {
     case "DoStatement":
@@ -398,27 +113,6 @@ function replaceStatement(
   );
 }
 
-function isClosedInlineStatement(
-  statement: Parser.Statement,
-  resolved: ResolveResult,
-): boolean {
-  let closed = true;
-  const inspect = (expression: Parser.Expression) => {
-    if (!isClosedInlineExpression(expression, resolved)) closed = false;
-  };
-  switch (statement.type) {
-    case "AssignmentStatement":
-      statement.variables.forEach(inspect);
-      statement.init.forEach(inspect);
-      return closed;
-    case "CallStatement":
-      inspect(statement.expression);
-      return closed;
-    default:
-      return false;
-  }
-}
-
 function hasFunctionScopeAncestor(
   symbolScope: Scope,
   functionScope: Scope,
@@ -429,41 +123,46 @@ function hasFunctionScopeAncestor(
   return false;
 }
 
-function bodyUsesOnlyOwnedBindings(
+/**
+ * 関数の本体をほかの場所へ写しても、どの名前も同じ変数を指すか。本体の中の変数は
+ * 写すときに名前を変えるので、外側の変数とglobalだけを確かめる。
+ */
+function namesStayBound(
   body: readonly Parser.Statement[],
+  callable: Callable,
   resolved: ResolveResult,
   functionScope: Scope,
-  allowReturns = false,
 ): boolean {
-  let safe = true;
-  const visitBlock = (statements: readonly Parser.Statement[]): void => {
-    statements.forEach((statement) => {
-      if (statement.type === "FunctionDeclaration") {
-        safe = false;
+  const outerNames = new Map<string, number>();
+  resolved.symbols.forEach((symbol) => {
+    if (hasFunctionScopeAncestor(symbol.scope, functionScope)) return;
+    outerNames.set(symbol.name, (outerNames.get(symbol.name) ?? 0) + 1);
+  });
+  let bound = true;
+  walkBlockDeep(body, {
+    onIdentifierReference: (identifier) => {
+      const symbol = resolved.symbolOf(identifier);
+      if (symbol && hasFunctionScopeAncestor(symbol.scope, functionScope))
         return;
-      }
-      if (statement.type === "ReturnStatement" && !allowReturns) {
-        safe = false;
-        return;
-      }
-      walkStatementForOwnedBindings(statement);
-    });
-  };
-  const walkStatementForOwnedBindings = (statement: Parser.Statement): void => {
-    walkStatement(statement, {
-      onIdentifierReference: (identifier) => {
-        const symbol = resolved.symbolOf(identifier);
-        if (symbol && !hasFunctionScopeAncestor(symbol.scope, functionScope))
-          safe = false;
-      },
-      onFunction: () => {
-        safe = false;
-      },
-      onBlock: visitBlock,
-    });
-  };
-  visitBlock(body);
-  return safe;
+      const allowed = symbol ? 1 : 0;
+      if (
+        symbol === callable.symbol ||
+        (outerNames.get(identifier.name) ?? 0) > allowed
+      )
+        bound = false;
+    },
+  });
+  return bound;
+}
+
+/** 関数の中の関数を除いて、`return`があるか。 */
+function containsReturn(body: readonly Parser.Statement[]): boolean {
+  return body.some(
+    (statement) =>
+      statement.type === "ReturnStatement" ||
+      (statement.type !== "FunctionDeclaration" &&
+        statementChildren(statement).some(containsReturn)),
+  );
 }
 
 function ownedLocalCount(
@@ -545,73 +244,12 @@ function alphaConvertOwnedCopies(
   visitPair(originals, copies);
 }
 
-/** Inline a straight-line, closed function body at a statement call site. */
-export function inlineClosedStatementFunctions(
-  chunk: Parser.Chunk,
-  analysis: InterproceduralAnalysis,
-  resolved: ResolveResult,
-  metadata: SourceMetadata,
-): StatementInlineRewriteResult {
-  let inlinedFunctions = 0;
-
-  analysis.callGraph.functions.forEach((callable) => {
-    const declaration = callable.declaration;
-    const symbol = callable.symbol;
-    if (
-      !symbol ||
-      !declaration.isLocal ||
-      declaration.parameters.length !== 0 ||
-      symbol.references.length !== 1 ||
-      metadata.annotationsOf(declaration).keep
-    )
-      return;
-
-    const executable = [...declaration.body];
-    const tail = executable.at(-1);
-    if (tail?.type === "ReturnStatement" && tail.arguments.length === 0)
-      executable.pop();
-    if (
-      executable.length === 0 ||
-      executable.some(
-        (statement) =>
-          metadata.annotationsOf(statement).keep ||
-          !isClosedInlineStatement(statement, resolved),
-      )
-    )
-      return;
-
-    const site = analysis.callGraph.calls.find(
-      (candidate) =>
-        candidate.owner.type === "CallStatement" &&
-        candidate.owner.expression === candidate.call &&
-        !candidate.hasUnknownTarget &&
-        candidate.targets.size === 1 &&
-        candidate.targets.has(callable) &&
-        candidate.call.type === "CallExpression" &&
-        candidate.call.arguments.length === 0 &&
-        candidate.call.base === symbol.references[0],
-    );
-    if (!site) return;
-
-    const replacements = executable.map((statement) =>
-      cloneWithFunctionOrigins(statement),
-    );
-    if (!replaceStatement(chunk.body, site.owner, replacements)) return;
-    metadata.replaceStatement(site.owner, replacements);
-    executable.forEach((source, index) => {
-      metadata.transferStatements([source], replacements[index]);
-    });
-    inlinedFunctions++;
-  });
-
-  return { changed: inlinedFunctions > 0, inlinedFunctions };
-}
-
 /**
- * Inline a non-returning statement function behind a lexical block and a
- * parameter-binding local. The binding statement is the semantic boundary:
- * arbitrary actuals keep Lua's original left-to-right evaluation and tuple
- * adjustment before the copied body starts.
+ * 1か所からだけ呼ぶ関数の本体を、呼び出す文の代わりに置く。先頭のlocalで引数を
+ * 受け取るので、引数を評価する順序と、値の個数の合わせ方は変わらない。
+ *
+ * 呼び出しだけの文のほかに、`x=f(a)`と`local x=f(a)`も、本体が最後の
+ * `return <式1つ>`でだけ値を返すなら対象にする。
  */
 export function inlineBoundStatementFunctions(
   chunk: Parser.Chunk,
@@ -634,7 +272,6 @@ export function inlineBoundStatementFunctions(
       !symbol ||
       !functionScope ||
       !declaration.isLocal ||
-      declaration.parameters.length === 0 ||
       declaration.parameters.some(
         (parameter) => parameter.type !== "Identifier",
       ) ||
@@ -645,57 +282,91 @@ export function inlineBoundStatementFunctions(
 
     const executable = [...declaration.body];
     const tail = executable.at(-1);
-    if (tail?.type === "ReturnStatement" && tail.arguments.length === 0)
-      executable.pop();
+    const returned =
+      tail?.type === "ReturnStatement" ? tail.arguments : undefined;
+    if (returned) executable.pop();
     if (
-      executable.length === 0 ||
+      (executable.length === 0 && declaration.parameters.length === 0) ||
+      containsReturn(executable) ||
       executable.some((statement) => metadata.annotationsOf(statement).keep) ||
-      !bodyUsesOnlyOwnedBindings(executable, resolved, functionScope)
+      !namesStayBound(declaration.body, callable, resolved, functionScope)
     )
       return;
 
     const site = analysis.callGraph.calls.find(
       (candidate) =>
-        candidate.owner.type === "CallStatement" &&
-        candidate.owner.expression === candidate.call &&
         !candidate.hasUnknownTarget &&
         candidate.targets.size === 1 &&
         candidate.targets.has(callable) &&
         candidate.call.type === "CallExpression" &&
         candidate.call.base === symbol.references[0],
     );
-    if (!site || site.call.type !== "CallExpression") return;
+    if (site?.call.type !== "CallExpression") return;
+    const receiver = receiverOf(site);
     if (
-      declaration.parameters.length > options.maxIntroducedLocalsAt(site.owner)
+      !receiver ||
+      (receiver.kind === "statement"
+        ? returned && returned.length > 0
+        : returned?.length !== 1)
     )
       return;
+    const available = options.maxIntroducedLocalsAt(site.owner);
+    if (declaration.parameters.length > available) return;
+    if (receiver.kind === "local") {
+      const { keep, keepName, exported } = metadata.annotationsOf(site.owner);
+      if (keep || keepName || exported || options.canExtendLocals !== true)
+        return;
+      // 本体のlocalは、この後の文からも見え続ける。後ろで宣言する分を残しておく。
+      if (ownedLocalCount(resolved, functionScope) > available - 100) return;
+    }
 
-    const binding: Parser.LocalStatement = {
-      type: "LocalStatement",
-      variables: declaration.parameters.map((parameter) =>
-        cloneWithFunctionOrigins(parameter as Parser.Identifier),
-      ),
-      init: site.call.arguments.map((argument) =>
-        cloneWithFunctionOrigins(argument),
-      ),
-    };
-    copyNodeOrigin(binding, site.owner);
+    const parameters = declaration.parameters.map((parameter) =>
+      cloneWithFunctionOrigins(parameter as Parser.Identifier),
+    );
     const copiedBody = executable.map((statement) =>
       cloneWithFunctionOrigins(statement),
     );
+    const result = returned?.map((value) => cloneWithFunctionOrigins(value));
     alphaConvertOwnedCopies(
-      [...declaration.parameters, ...executable],
-      [...binding.variables, ...copiedBody],
+      [declaration.parameters, executable, returned],
+      [parameters, copiedBody, result],
       resolved,
       functionScope,
     );
-    const replacement: Parser.DoStatement = {
-      type: "DoStatement",
-      body: [binding, ...copiedBody],
-    };
-    copyNodeOrigin(replacement, site.owner);
-    if (!replaceStatement(chunk.body, site.owner, [replacement])) return;
-    metadata.replaceStatement(site.owner, [replacement]);
+    const body: Parser.Statement[] = [];
+    if (parameters.length > 0 || site.call.arguments.length > 0) {
+      const binding: Parser.LocalStatement = {
+        type: "LocalStatement",
+        variables:
+          parameters.length > 0
+            ? parameters
+            : [{ type: "Identifier", name: "__stormDiscard" }],
+        init: site.call.arguments.map((argument) =>
+          cloneWithFunctionOrigins(argument),
+        ),
+      };
+      copyNodeOrigin(binding, site.owner);
+      body.push(binding);
+    }
+    body.push(...copiedBody);
+    if (receiver.kind !== "statement" && result) {
+      const store = {
+        type:
+          receiver.kind === "local" ? "LocalStatement" : "AssignmentStatement",
+        variables: [cloneWithFunctionOrigins(receiver.variable)],
+        init: result,
+      } as Parser.LocalStatement | Parser.AssignmentStatement;
+      copyNodeOrigin(store, site.owner);
+      body.push(store);
+    }
+    let replacements = body;
+    if (receiver.kind !== "local") {
+      const block: Parser.DoStatement = { type: "DoStatement", body };
+      copyNodeOrigin(block, site.owner);
+      replacements = [block];
+    }
+    if (!replaceStatement(chunk.body, site.owner, replacements)) return;
+    metadata.replaceStatement(site.owner, replacements);
     executable.forEach((source, index) => {
       metadata.transferStatements([source], copiedBody[index]);
     });
@@ -704,6 +375,32 @@ export function inlineBoundStatementFunctions(
   });
 
   return { changed: inlinedFunctions > 0, inlinedFunctions };
+}
+
+/** 呼び出しの結果を、文がどう受け取るか。式の途中で使う文は対象にしない。 */
+function receiverOf(site: CallSite):
+  | { readonly kind: "statement" }
+  | {
+      readonly kind: "local" | "assignment";
+      readonly variable: Parser.Identifier;
+    }
+  | undefined {
+  const { owner, call } = site;
+  if (owner.type === "CallStatement")
+    return owner.expression === call ? { kind: "statement" } : undefined;
+  if (
+    (owner.type !== "LocalStatement" && owner.type !== "AssignmentStatement") ||
+    owner.variables.length !== 1 ||
+    owner.init.length !== 1 ||
+    owner.init[0] !== call
+  )
+    return undefined;
+  const [variable] = owner.variables;
+  if (variable.type !== "Identifier") return undefined;
+  return {
+    kind: owner.type === "LocalStatement" ? "local" : "assignment",
+    variable,
+  };
 }
 
 /**
@@ -738,12 +435,7 @@ export function inlineTailCallFunctions(
       declaration.body.length === 0 ||
       symbol.references.length !== 1 ||
       metadata.annotationsOf(declaration).keep ||
-      !bodyUsesOnlyOwnedBindings(
-        declaration.body,
-        resolved,
-        functionScope,
-        true,
-      )
+      !namesStayBound(declaration.body, callable, resolved, functionScope)
     )
       return;
 

@@ -4,174 +4,25 @@
 //   local a=b ... a ... a ->  ... b ... b   （どちらも再代入しないとき）
 //
 // 式を後ろへ移すと、間にある処理との順序が入れ替わる。移す式と、その前に評価される
-// ものが互いに影響しないときだけ移す。
+// ものが互いに影響しないときだけ移す（`evaluationOrder.ts`）。
 import Parser from "luaparse";
 import { walkBlockDeep, walkExpression } from "./astWalk";
+import {
+  canSwap,
+  Effects,
+  EvaluationOrder,
+  FAILS,
+  GlobalStability,
+  libraryFunctionOf,
+  READS,
+  Replace,
+  SINGLE_RESULT_FUNCTIONS,
+  WRITES,
+} from "./evaluationOrder";
 import { matchModuleCall } from "./linker";
-import { collectWrittenSymbols, ResolveResult, Symbol } from "./resolver";
+import { collectWrittenSymbols, ResolveResult } from "./resolver";
 import { SourceMetadata } from "./sourceMetadata";
 import { isMultiValue, markTruncated } from "./truncatedCall";
-
-export interface InlineLocalsOptions {
-  /** 実行中に差し替わらないグローバルか。 */
-  readonly isStableGlobal: (name: string) => boolean;
-  /** 中の関数も差し替わらないテーブルか。 */
-  readonly isStableLibrary: (name: string) => boolean;
-}
-
-/**
- * 式を評価したときに起こること。
- * - `none`: 何も起こさず、いつ評価しても同じ値になる。
- * - `reads`: 何も起こさないが、代入で変わりうる変数を読む。
- * - `effects`: 呼び出しやエラーなど、ほかの処理と順序を入れ替えられない。
- */
-type Effect = "none" | "reads" | "effects";
-const EFFECT_ORDER: readonly Effect[] = ["none", "reads", "effects"];
-const stronger = (left: Effect, right: Effect): Effect =>
-  EFFECT_ORDER.indexOf(left) < EFFECT_ORDER.indexOf(right) ? right : left;
-
-type Replace = (expression: Parser.Expression) => void;
-
-/** 評価される順に式をたどり、`target`に着くまでに起こることを集める。 */
-class EvaluationOrder {
-  effect: Effect = "none";
-  found: { readonly replace: Replace; readonly conditional: boolean } | null =
-    null;
-  private conditional = false;
-
-  constructor(
-    private readonly resolved: ResolveResult,
-    private readonly written: ReadonlySet<Symbol>,
-    private readonly options: InlineLocalsOptions,
-    private readonly target?: Parser.Identifier,
-  ) {}
-
-  private add(effect: Effect): void {
-    this.effect = stronger(this.effect, effect);
-  }
-
-  list(expressions: Parser.Expression[]): boolean {
-    return expressions.some((expression, index) =>
-      this.visit(expression, (replacement) => {
-        expressions[index] = replacement;
-      }),
-    );
-  }
-
-  /** `target`を見つけたら、そこで止まって`true`を返す。 */
-  visit(expression: Parser.Expression, replace: Replace): boolean {
-    if (expression === this.target) {
-      this.found = { replace, conditional: this.conditional };
-      return true;
-    }
-    switch (expression.type) {
-      case "Identifier": {
-        const symbol = this.resolved.symbolOf(expression);
-        const stable = symbol
-          ? !this.written.has(symbol)
-          : this.options.isStableGlobal(expression.name);
-        if (!stable) this.add("reads");
-        return false;
-      }
-      case "StringLiteral":
-      case "NumericLiteral":
-      case "BooleanLiteral":
-      case "NilLiteral":
-      case "VarargLiteral":
-      case "FunctionDeclaration":
-        return false;
-      case "LogicalExpression": {
-        if (this.left(expression)) return true;
-        const outer = this.conditional;
-        this.conditional = true;
-        if (this.right(expression)) return true;
-        this.conditional = outer;
-        return false;
-      }
-      case "BinaryExpression":
-        if (this.left(expression) || this.right(expression)) return true;
-        this.add("effects");
-        return false;
-      case "UnaryExpression":
-        if (
-          this.visit(expression.argument, (replacement) => {
-            expression.argument = replacement;
-          })
-        )
-          return true;
-        if (
-          expression.operator !== "not" &&
-          expression.argument.type !== "NumericLiteral"
-        )
-          this.add("effects");
-        return false;
-      case "CallExpression":
-        if (this.base(expression) || this.list(expression.arguments))
-          return true;
-        this.add("effects");
-        return false;
-      case "TableCallExpression":
-        if (
-          this.base(expression) ||
-          this.visit(expression.arguments, () => undefined)
-        )
-          return true;
-        this.add("effects");
-        return false;
-      case "StringCallExpression":
-        if (this.base(expression)) return true;
-        this.add("effects");
-        return false;
-      case "IndexExpression":
-        if (
-          this.base(expression) ||
-          this.visit(expression.index, (replacement) => {
-            expression.index = replacement;
-          })
-        )
-          return true;
-        this.add("effects");
-        return false;
-      case "MemberExpression": {
-        if (this.base(expression)) return true;
-        const { base } = expression;
-        const stable =
-          base.type === "Identifier" &&
-          !this.resolved.symbolOf(base) &&
-          this.options.isStableLibrary(base.name);
-        if (!stable) this.add("effects");
-        return false;
-      }
-      case "TableConstructorExpression":
-        return expression.fields.some(
-          (field) =>
-            (field.type === "TableKey" &&
-              this.visit(field.key, (replacement) => {
-                field.key = replacement;
-              })) ||
-            this.visit(field.value, (replacement) => {
-              field.value = replacement;
-            }),
-        );
-    }
-  }
-
-  private left(node: { left: Parser.Expression }): boolean {
-    return this.visit(node.left, (replacement) => {
-      node.left = replacement;
-    });
-  }
-  private right(node: { right: Parser.Expression }): boolean {
-    return this.visit(node.right, (replacement) => {
-      node.right = replacement;
-    });
-  }
-  private base(node: { base: Parser.Expression }): boolean {
-    return this.visit(node.base, (replacement) => {
-      node.base = replacement;
-    });
-  }
-}
 
 /** 文の中で、必ず最初に一度だけ評価される部分をたどる。 */
 function visitStatement(
@@ -241,24 +92,34 @@ function visitStatement(
   }
 }
 
-const SINGLE_RESULT_FUNCTIONS: ReadonlySet<string> = new Set([
-  ...[
-    ...["abs", "acos", "asin", "atan", "ceil", "cos", "deg", "exp", "floor"],
-    ...["fmod", "log", "max", "min", "rad", "random", "sin", "sqrt", "tan"],
-    ...["tointeger", "type", "ult"],
-  ].map((name) => `math.${name}`),
-  ...["char", "format", "len", "lower", "rep", "reverse", "sub", "upper"].map(
-    (name) => `string.${name}`,
-  ),
-  "table.concat",
-  "input.getNumber",
-  "input.getBool",
-  "property.getNumber",
-  "property.getBool",
-  "property.getText",
-  "screen.getWidth",
-  "screen.getHeight",
-]);
+/** `visitStatement`がたどらなかった部分で起こること。 */
+function remainingEffects(statement: Parser.Statement): Effects {
+  switch (statement.type) {
+    case "LocalStatement":
+    case "CallStatement":
+      return 0;
+    case "FunctionDeclaration":
+      return statement.isLocal ? 0 : READS | FAILS | WRITES;
+    default:
+      return READS | FAILS | WRITES;
+  }
+}
+
+/** 文の終わりまで進まないか、途中へ飛び込まれることのある文。 */
+function breaksSequence(statement: Parser.Statement): boolean {
+  switch (statement.type) {
+    case "LabelStatement":
+    case "GotoStatement":
+    case "BreakStatement":
+    case "ReturnStatement":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** 使う場所を探す範囲。長いブロックで時間がかかりすぎないようにする。 */
+const MAX_DISTANCE = 50;
 
 /** `require`は、値を直接localへ入れる形のときにいちばん短く展開できる。 */
 function loadsModule(expression: Parser.Expression): boolean {
@@ -275,7 +136,7 @@ export function inlineLocals(
   chunk: Parser.Chunk,
   resolved: ResolveResult,
   metadata: SourceMetadata,
-  options: InlineLocalsOptions,
+  options: GlobalStability,
 ): boolean {
   const written = collectWrittenSymbols(chunk.body, resolved);
   const symbolsByName = new Map<string, number>();
@@ -284,24 +145,31 @@ export function inlineLocals(
   );
   let changed = false;
 
-  /** `math.max(a,b)`のように、結果がいつも1つと決まっている標準の関数の呼び出し。 */
-  const returnsOneValue = (call: Parser.Expression): boolean => {
-    if (call.type !== "CallExpression") return false;
-    const { base } = call;
-    if (base.type !== "MemberExpression" || base.indexer !== ".") return false;
-    const library = base.base;
-    return (
-      library.type === "Identifier" &&
-      !resolved.symbolOf(library) &&
-      options.isStableLibrary(library.name) &&
-      SINGLE_RESULT_FUNCTIONS.has(`${library.name}.${base.identifier.name}`)
+  const returnsOneValue = (call: Parser.Expression): boolean =>
+    SINGLE_RESULT_FUNCTIONS.has(
+      libraryFunctionOf(call, resolved, options) ?? "",
     );
+
+  const readsAmbiguousName = (value: Parser.Expression): boolean => {
+    let ambiguous = false;
+    walkExpression(value, {
+      onIdentifierReference: (identifier) => {
+        const allowed = resolved.symbolOf(identifier) ? 1 : 0;
+        if ((symbolsByName.get(identifier.name) ?? 0) > allowed)
+          ambiguous = true;
+      },
+      onFunction: () => {
+        ambiguous = true;
+      },
+    });
+    return ambiguous;
   };
 
   const tryInline = (
-    statement: Parser.Statement,
-    next: Parser.Statement | undefined,
+    body: readonly Parser.Statement[],
+    index: number,
   ): boolean => {
+    const statement = body[index];
     if (
       statement.type !== "LocalStatement" ||
       statement.variables.length !== 1 ||
@@ -335,8 +203,7 @@ export function inlineLocals(
       }
     }
 
-    if (!next || symbol.references.length !== 1 || loadsModule(value))
-      return false;
+    if (symbol.references.length !== 1 || loadsModule(value)) return false;
     const own = new EvaluationOrder(resolved, written, options);
     own.visit(value, () => undefined);
     const before = new EvaluationOrder(
@@ -345,14 +212,21 @@ export function inlineLocals(
       options,
       symbol.references[0],
     );
-    visitStatement(next, before);
-    if (!before.found) return false;
-    const { found, effect } = before;
-    const independent =
-      own.effect === "none" ||
-      (own.effect === "reads" && effect !== "effects") ||
-      (effect === "none" && !found.conditional);
-    if (!independent) return false;
+    const last = Math.min(body.length, index + 1 + MAX_DISTANCE);
+    let position = index + 1;
+    for (; position < last; position++) {
+      const following = body[position];
+      visitStatement(following, before);
+      if (before.found || breaksSequence(following)) break;
+      before.add(remainingEffects(following));
+      if (!canSwap(own.effects, before.effects)) break;
+    }
+    const { found, effects } = before;
+    if (!found || !canSwap(own.effects, effects)) return false;
+    if (found.conditional && (own.effects & (FAILS | WRITES)) !== 0)
+      return false;
+    // 離れた場所では、同じ名前の別の変数が見えているかもしれない。
+    if (position > index + 1 && readsAmbiguousName(value)) return false;
     // localは1つの値だけを受け取っていた。
     if (isMultiValue(value) && !returnsOneValue(value)) markTruncated(value);
     found.replace(value);
@@ -363,7 +237,7 @@ export function inlineLocals(
     // 後ろから順に見ると、`local a=f() local b=g() h(a,b)`を一度に移せる。
     for (let index = body.length - 1; index >= 0; index--) {
       const next = body.at(index + 1);
-      if (!tryInline(body[index], next)) continue;
+      if (!tryInline(body, index)) continue;
       metadata.removeStatement(body[index], next);
       body.splice(index, 1);
       changed = true;

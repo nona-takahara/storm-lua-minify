@@ -402,6 +402,7 @@ class Generator {
       return `${name}.${field}=${this.expression(type)}`;
     }
     if (choice < 68) {
+      if (this.chance(0.5)) return this.helper(depth);
       const signature = this.signature();
       const names = this.parameterNames(signature.parameters.length);
       const name = this.newName();
@@ -467,6 +468,45 @@ class Generator {
     this.loopDepth--;
     // 数える変数の宣言が、外側の同名変数を隠さないように囲む。
     return `do\n${loop}\nend`;
+  }
+
+  /** 値を1つ返す小さな関数と、その呼び出し。呼び出し側へ直接書ける形が多い。 */
+  private helper(depth: number): string {
+    const signature: FunctionType = {
+      parameters: Array.from({ length: this.below(4) }, () =>
+        this.pick(VALUE_TYPES),
+      ),
+      results: [this.pick(VALUE_TYPES)],
+    };
+    const serial = String(this.serial++);
+    const names = signature.parameters.map(
+      (_, index) => `parameter${serial}_${String(index)}`,
+    );
+    const name = `helper${serial}`;
+    const body = this.withScope(() => {
+      names.forEach((parameter, index) => {
+        this.declare(parameter, {
+          kind: "value",
+          type: signature.parameters[index],
+        });
+      });
+      const statements =
+        depth > 3 || this.chance(0.6)
+          ? ""
+          : this.block(depth + 1, 2, undefined);
+      return `${statements}\n${this.returned(signature.results)}`;
+    });
+    const lines = [`local function ${name}(${names.join(",")})\n${body}\nend`];
+    for (let count = 1 + this.below(3); count > 0; count--) {
+      const call = this.callOf(name, signature, 1);
+      if (this.chance(0.4)) {
+        const result = `result${String(this.serial++)}`;
+        lines.push(`local ${result}=${call}`);
+        this.declare(result, { kind: "value", type: signature.results[0] });
+      } else lines.push(`out(${this.chance(0.3) ? "1," : ""}${call})`);
+    }
+    this.declare(name, { kind: "function", signature });
+    return lines.join("\n");
   }
 
   private observe(): string {

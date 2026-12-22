@@ -131,6 +131,7 @@ function exports.used() return helper() end
 return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
+      { functionInlining: false },
     );
     expect(result.code).toContain("constant=7");
     expect(result.code).toContain("helper");

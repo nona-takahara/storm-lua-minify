@@ -32,7 +32,9 @@ import {
   collectRenameableGlobals,
   dynamicGlobalAccess,
 } from "./globalRename";
-import { inlineLocals, InlineLocalsOptions } from "./inlineLocals";
+import { GlobalStability } from "./evaluationOrder";
+import { inlineExpressionFunctions } from "./inlineExpressionFunctions";
+import { inlineLocals } from "./inlineLocals";
 import { simplifyBlocks } from "./simplifyBlocks";
 import { memberAliasTables, RUNTIME_GLOBALS } from "./runtimeGlobals";
 import {
@@ -70,9 +72,6 @@ import {
 import { propagateInterproceduralConstants } from "./interproceduralConstants";
 import {
   inlineBoundStatementFunctions,
-  inlineClosedStatementFunctions,
-  inlineClosedSingleUseFunctions,
-  inlineLiteralArgumentFunctions,
   inlineTailCallFunctions,
   pruneTrailingUnusedParameters,
 } from "./functionRewrites";
@@ -183,6 +182,7 @@ const OBSERVED_GATES: ReadonlySet<CostGateKey> = new Set<CostGateKey>([
   "exportDce",
   "constantPropagation",
   "constantEvaluation",
+  "repeatedInline",
 ]);
 
 function sourceRangeOf(node: object): [number, number] | undefined {
@@ -213,6 +213,8 @@ export class Minifier {
   private names?: NameAssignment;
   /** 先頭にまとめて宣言する別名。名前と一緒に決める。 */
   private aliasPlan?: AliasPlan;
+  /** 何度も呼ぶ関数を、呼び出す場所へ書いてよい段階に入ったか。 */
+  private inlinesRepeatedCalls = false;
   private sameVariablesForOutput:
     ReadonlyMap<LocalSymbol, LocalSymbol> | undefined;
   private readonly moduleMetadata = new Map<string, SourceMetadata>();
@@ -1043,40 +1045,29 @@ export class Minifier {
         );
         return { changed: result.changed, invalidatesResolve: result.changed };
       });
-    if (this.mode.functionInlining)
-      passes.run("inline-closed-single-use-functions", (currentResolve) => {
+    if (this.mode.functionInlining) {
+      const stability = this.globalStability();
+      passes.run("inline-expression-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
-        const result = inlineClosedSingleUseFunctions(
-          analysis.interprocedural,
+        const result = inlineExpressionFunctions(
+          ast,
+          analysis.callGraph,
           currentResolve,
           this.getSourceMetadata(moduleName),
+          {
+            ...stability,
+            inlineRepeatedCalls: this.inlinesRepeatedCalls,
+          },
         );
-        recordAccepted(
-          "inline-closed-single-use-functions",
-          result.inlinedFunctions,
-        );
+        if (result.inlinedRepeatedCalls)
+          this.effectiveGates.add("repeatedInline");
+        recordAccepted("inline-expression-functions", result.inlinedFunctions);
         return {
           changed: result.changed,
           invalidatesResolve: result.changed,
         };
       });
-    if (this.mode.functionInlining)
-      passes.run("inline-literal-argument-functions", (currentResolve) => {
-        const analysis = passes.optimizerAnalysis();
-        const result = inlineLiteralArgumentFunctions(
-          analysis.interprocedural,
-          currentResolve,
-          this.getSourceMetadata(moduleName),
-        );
-        recordAccepted(
-          "inline-literal-argument-functions",
-          result.inlinedFunctions,
-        );
-        return {
-          changed: result.changed,
-          invalidatesResolve: result.changed,
-        };
-      });
+    }
     if (this.mode.functionInlining)
       passes.run("inline-tail-call-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
@@ -1108,24 +1099,6 @@ export class Minifier {
         };
       });
     if (this.mode.functionInlining)
-      passes.run("inline-closed-statement-functions", (currentResolve) => {
-        const analysis = passes.optimizerAnalysis();
-        const result = inlineClosedStatementFunctions(
-          ast,
-          analysis.interprocedural,
-          currentResolve,
-          this.getSourceMetadata(moduleName),
-        );
-        recordAccepted(
-          "inline-closed-statement-functions",
-          result.inlinedFunctions,
-        );
-        return {
-          changed: result.changed,
-          invalidatesResolve: result.changed,
-        };
-      });
-    if (this.mode.functionInlining)
       passes.run("inline-bound-statement-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
         const localResources = analyzeLocalResourceUsage(ast);
@@ -1148,6 +1121,8 @@ export class Minifier {
                 ),
               );
             },
+            canExtendLocals:
+              this.mode.localRenaming && this.lifetimeChangesAllowed(),
           },
         );
         recordAccepted(
@@ -1173,7 +1148,7 @@ export class Minifier {
    */
   private reenterTransforms(moduleNames: readonly string[]): void {
     const dirty = new Set(moduleNames);
-    while (dirty.size > 0) {
+    do {
       while (dirty.size > 0) {
         const moduleName = dirty.values().next().value;
         if (moduleName === undefined) break;
@@ -1193,7 +1168,18 @@ export class Minifier {
       this.linkOrder.forEach((name) => {
         if (before.get(name) !== this.moduleResolve.get(name)) dirty.add(name);
       });
-    }
+      // 何度も呼ぶ関数は、呼び出し方に合わせた特殊化が終わってから書き換える。先に
+      // 一部の呼び出しを消すと、残りの呼び出しを特殊化できなくなる。
+      if (
+        dirty.size === 0 &&
+        !this.inlinesRepeatedCalls &&
+        this.gateOpen("functionRewrite") &&
+        this.gateOpen("repeatedInline")
+      ) {
+        this.inlinesRepeatedCalls = true;
+        this.linkOrder.forEach((name) => dirty.add(name));
+      }
+    } while (dirty.size > 0);
   }
 
   private pruneWholeProgramParameters(
@@ -1910,7 +1896,7 @@ export class Minifier {
   }
 
   /** 実行中に差し替わらないグローバルと、中の関数も差し替わらないテーブルを調べる。 */
-  private globalStability(): InlineLocalsOptions {
+  private globalStability(): GlobalStability {
     const resolves = [...this.moduleResolve.values()];
     const canChange =
       dynamicGlobalAccess(resolves, this.mode.runtimeProfile) !== "none";
@@ -1931,6 +1917,14 @@ export class Minifier {
         RUNTIME_GLOBALS.has(name) &&
         isStableGlobal(name) &&
         !usedAsValue.has(name),
+      hasMetatables:
+        this.mode.runtimeProfile !== "stormworks" ||
+        canChange ||
+        resolves.some(({ globals }) =>
+          ["setmetatable", "getmetatable", "debug"].some((name) =>
+            globals.has(name),
+          ),
+        ),
     };
   }
 

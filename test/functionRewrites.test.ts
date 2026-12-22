@@ -3,12 +3,10 @@ import { describe, expect, test } from "vitest";
 import { analyzeCallGraph } from "../src/callGraph";
 import {
   inlineBoundStatementFunctions,
-  inlineClosedStatementFunctions,
-  inlineClosedSingleUseFunctions,
-  inlineLiteralArgumentFunctions,
   inlineTailCallFunctions,
   pruneTrailingUnusedParameters,
 } from "../src/functionRewrites";
+import { inlineExpressionFunctions } from "../src/inlineExpressionFunctions";
 import { analyzeInterprocedural } from "../src/interproceduralAnalysis";
 import { analyzeOptimizerFacts } from "../src/optimizerFacts";
 import { resolveScopes } from "../src/resolver";
@@ -39,6 +37,13 @@ function firstFunction(chunk: Parser.Chunk): Parser.FunctionDeclaration {
     throw new Error("expected a function declaration");
   return statement;
 }
+
+const STABILITY = {
+  isStableGlobal: () => true,
+  isStableLibrary: () => false,
+  hasMetatables: false,
+  inlineRepeatedCalls: true,
+};
 
 describe("function rewrites", () => {
   test("prunes only the contiguous unused parameter tail", () => {
@@ -102,20 +107,26 @@ describe("function rewrites", () => {
     const originalExpression = (
       firstFunction(chunk).body[0] as Parser.ReturnStatement
     ).arguments[0];
-    const result = inlineClosedSingleUseFunctions(
-      analyzeInterprocedural(chunk, resolved, callGraph),
+    const result = inlineExpressionFunctions(
+      chunk,
+      callGraph,
       resolved,
       new SourceMetadata(chunk, source),
+      STABILITY,
     );
     const finalReturn = chunk.body[1] as Parser.ReturnStatement;
 
-    expect(result).toEqual({ changed: true, inlinedFunctions: 1 });
+    expect(result).toEqual({
+      changed: true,
+      inlinedFunctions: 1,
+      inlinedRepeatedCalls: false,
+    });
     expect(finalReturn.arguments[0].type).toBe("BinaryExpression");
     expect(finalReturn.arguments[0]).not.toBe(originalExpression);
     expect(finalReturn.arguments[0].loc).toEqual(originalExpression.loc);
   });
 
-  test("rejects local/upvalue capture until alpha conversion is available", () => {
+  test("rejects a captured local that another local shadows at the call site", () => {
     const source =
       "local captured=1 local function value() return captured end do local captured=2 return value() end";
     const chunk = Parser.parse(source, {
@@ -127,13 +138,19 @@ describe("function rewrites", () => {
     const resolved = resolveScopes(chunk);
     const facts = analyzeOptimizerFacts(chunk, resolved);
     const callGraph = analyzeCallGraph(chunk, resolved, facts);
-    const result = inlineClosedSingleUseFunctions(
-      analyzeInterprocedural(chunk, resolved, callGraph),
+    const result = inlineExpressionFunctions(
+      chunk,
+      callGraph,
       resolved,
       new SourceMetadata(chunk, source),
+      STABILITY,
     );
 
-    expect(result).toEqual({ changed: false, inlinedFunctions: 0 });
+    expect(result).toEqual({
+      changed: false,
+      inlinedFunctions: 0,
+      inlinedRepeatedCalls: false,
+    });
   });
 
   test("splices a closed straight-line body at its only statement call", () => {
@@ -148,16 +165,17 @@ describe("function rewrites", () => {
     const resolved = resolveScopes(chunk);
     const facts = analyzeOptimizerFacts(chunk, resolved);
     const callGraph = analyzeCallGraph(chunk, resolved, facts);
-    const result = inlineClosedStatementFunctions(
+    const result = inlineBoundStatementFunctions(
       chunk,
       analyzeInterprocedural(chunk, resolved, callGraph),
       resolved,
       new SourceMetadata(chunk, source),
+      { maxIntroducedLocalsAt: () => 10 },
     );
 
     expect(result).toEqual({ changed: true, inlinedFunctions: 1 });
-    expect(chunk.body.map((statement) => statement.type)).toEqual([
-      "FunctionDeclaration",
+    const block = chunk.body[1] as Parser.DoStatement;
+    expect(block.body.map((statement) => statement.type)).toEqual([
       "CallStatement",
       "AssignmentStatement",
     ]);
@@ -178,14 +196,20 @@ describe("function rewrites", () => {
     const call = callGraph.calls.at(-1)?.call;
     if (call?.type !== "CallExpression") throw new Error("expected call");
     const firstActualLoc = call.arguments[0].loc;
-    const result = inlineLiteralArgumentFunctions(
-      analyzeInterprocedural(chunk, resolved, callGraph),
+    const result = inlineExpressionFunctions(
+      chunk,
+      callGraph,
       resolved,
       new SourceMetadata(chunk, source),
+      STABILITY,
     );
     const finalReturn = chunk.body[1] as Parser.ReturnStatement;
 
-    expect(result).toEqual({ changed: true, inlinedFunctions: 1 });
+    expect(result).toEqual({
+      changed: true,
+      inlinedFunctions: 1,
+      inlinedRepeatedCalls: false,
+    });
     expect(finalReturn.arguments[0].type).toBe("BinaryExpression");
     const strings: Parser.StringLiteral[] = [];
     const collectStrings = (value: unknown): void => {
