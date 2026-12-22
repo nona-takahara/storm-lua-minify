@@ -18,8 +18,6 @@ export interface AliasOptions {
   /** 対応するモジュール。 */
   readonly modules: readonly LinkedModule[];
   readonly canAliasGlobal: (name: string) => boolean;
-  /** 中の関数へ別名を付けてよいテーブル。 */
-  readonly memberTables: ReadonlySet<string>;
   /** `property.getText(...)`のように、元の表記を保つ呼び出しか。 */
   readonly isVerbatimCall: (
     expression: Parser.Expression,
@@ -82,7 +80,8 @@ function classifyPositions(options: AliasOptions) {
   const soleArguments = new WeakSet<Parser.Expression>();
   /** 別名にすると`("x"):rep()`の括弧が消える式。 */
   const bases = new WeakSet<Parser.Expression>();
-  const memberBases = new WeakSet<Parser.Expression>();
+  /** 値がほかの変数へ渡らない位置。`x.f`の`x`や、`if x`の`x`。 */
+  const readsOnly = new WeakSet<Parser.Expression>();
   const excludeAll = (expression: Parser.Expression) => {
     walkExpression(expression, {
       onExpression: (part) => excluded.add(part),
@@ -96,6 +95,15 @@ function classifyPositions(options: AliasOptions) {
           statement.variables.forEach((target) => excluded.add(target));
         if (statement.type === "FunctionDeclaration" && statement.identifier)
           excluded.add(statement.identifier);
+        if (statement.type === "IfStatement")
+          statement.clauses.forEach((clause) => {
+            if (clause.type !== "ElseClause") readsOnly.add(clause.condition);
+          });
+        if (
+          statement.type === "WhileStatement" ||
+          statement.type === "RepeatStatement"
+        )
+          readsOnly.add(statement.condition);
       },
       onExpression: (expression) => {
         if (
@@ -106,6 +114,17 @@ function classifyPositions(options: AliasOptions) {
           return;
         }
         switch (expression.type) {
+          case "UnaryExpression":
+            readsOnly.add(expression.argument);
+            break;
+          case "BinaryExpression":
+            readsOnly.add(expression.left);
+            readsOnly.add(expression.right);
+            break;
+          case "LogicalExpression":
+            // `x and y`が`x`になるのは、`x`がテーブルでないときだけ。
+            if (expression.operator === "and") readsOnly.add(expression.left);
+            break;
           case "CallExpression":
             bases.add(expression.base);
             if (expression.arguments.length === 1)
@@ -120,7 +139,7 @@ function classifyPositions(options: AliasOptions) {
             break;
           case "MemberExpression":
             bases.add(expression.base);
-            if (expression.indexer === ".") memberBases.add(expression.base);
+            if (expression.indexer === ".") readsOnly.add(expression.base);
             break;
           case "IndexExpression":
             bases.add(expression.base);
@@ -144,14 +163,14 @@ function classifyPositions(options: AliasOptions) {
       },
     });
   });
-  return { excluded, soleArguments, bases, memberBases };
+  return { excluded, soleArguments, bases, readsOnly };
 }
 
 /** 別名にできる式を、同じ値ごとにまとめて数える。 */
 function collectCandidates(program: LinkedProgram, options: AliasOptions) {
   const positions = classifyPositions(options);
   const candidates = new Map<string, Candidate>();
-  /** 関数の取り出し以外でも使われるグローバル。無い環境かもしれない。 */
+  /** ほかの変数へ渡したり中身へ代入したりしていて、中の関数が変わりうるグローバル。 */
   const usedAsValue = new Set<string>();
   /** 取り出し元のグローバルが、中の関数の別名と一緒に消える回数。 */
   const functionDepths: { active: number; scopes: number[] }[] = [];
@@ -182,7 +201,7 @@ function collectCandidates(program: LinkedProgram, options: AliasOptions) {
     if (expression.type === "Identifier") {
       const { name } = expression;
       if (resolved.symbolOf(expression)) return;
-      if (isExcluded || !positions.memberBases.has(expression))
+      if (isExcluded || !positions.readsOnly.has(expression))
         usedAsValue.add(name);
       if (isExcluded || !options.canAliasGlobal(name)) return;
       add(
@@ -206,7 +225,6 @@ function collectCandidates(program: LinkedProgram, options: AliasOptions) {
         return;
       }
       if (indexer !== "." || !options.canAliasGlobal(base.name)) return;
-      if (!options.memberTables.has(base.name)) return;
       add(
         expression,
         {
