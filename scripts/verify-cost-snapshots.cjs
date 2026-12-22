@@ -13,7 +13,7 @@ if (!baselineDist)
 // Generation wrappers call lexical factories; count both entry paths together.
 const counted = [
   ["resolver", "resolveScopes"],
-  ["renamer", "assignRenames"],
+  ["renamer", "assignNames"],
   ["optimizerAnalysis", "analyzeOptimizer"],
   ["optimizerAnalysis", "analyzeOptimizerAtGeneration", "analyzeOptimizer"],
   ["optimizerFacts", "analyzeOptimizerFacts"],

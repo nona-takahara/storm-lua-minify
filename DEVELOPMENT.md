@@ -93,6 +93,12 @@ npmへの公開は、`.github/workflows/publish.yml`が行います。以下の�
 
 ライブラリAPIで`collectOptimizationDiagnostics: true`を指定すると、`Minifier.optimizationDiagnostics`からruntime、module、pass別の候補採否、依存DAG上の拒否理由、gate別の最終採否、共同trial全体の`optimizer-final-cost`判断を取得できます。候補発見の診断は共同trialから、公開されるASTと解析stateは実際に選んだ候補から取得します。共同trial全体のbyte差は`optimizer-final-cost`だけに記録し、gateごとに重複計上しません。診断は既定offで、on／offによって生成コードとSource Mapは変化しません。`selectTransactionalMinifierVariant`は、任意のmode同士を同じ条件で比較する調査用APIです。
 
+### 名前の割り当て
+
+local、label、内部用のglobalの新しい名前は、ほかの変換がすべて終わった後に、全モジュールをまとめて決めます（`src/renamer.ts`）。
+
+2つの変数に同じ名前を付けてよいかは、Luaの見え方の規則だけで決めます。変数Aを参照する場所で、Aより後に宣言した変数Bが見えているなら、同じ名前にはできません。それ以外は同じ名前にできます。`src/programWalk.ts`が、出力と同じ順序と入れ子で全モジュールをたどり、この関係を集めます。`require`などの展開方法を変えるときは、`src/ast2lua.ts`とこのファイルを一緒に変えてください。割り当てた後には、出力の各参照が元の変数へ届くことをもう一度たどって確かめ、違えば例外にします。
+
 ### オプションを切り離す判断基準
 
 個別スイッチは、実装上の関数の数ではなく、利用者が別々に許可・拒否したい意味変化を境界にします。同じ解析や変換パスを共有していても、次のいずれかが異なるなら別スイッチにします。
@@ -106,7 +112,7 @@ npmへの公開は、`.github/workflows/publish.yml`が行います。以下の�
 
 | 変換単位                                                            | 主な境界                                                                                                                                                                              |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `local-renaming`, `global-renaming`, `field-renaming`               | local、global、fieldでは名前を外部から観測する経路が異なる。globalとfieldはリンクされた全モジュールを調べる                                                                           |
+| `local-renaming`, `global-renaming`, `field-renaming`               | local、global、fieldでは名前を外部から観測する経路が異なる。名前はリンクされた全モジュールをまとめて決める                                                                            |
 | `local-name-reuse`                                                  | 名前を短くすることとは別に、異なる生存期間で同じ名前を再利用する。debug introspectionからの観測条件を持つ                                                                             |
 | `global-aliasing`                                                   | global名自体の変更ではなく、localへの読取りを追加する。alias宣言を後続の文結合より先に実行する                                                                                        |
 | `local-declaration-merging`                                         | 隣接宣言を一つの並列代入へ変える。初期化式の評価順と束縛前参照を保存できる候補に限る                                                                                                  |
@@ -326,17 +332,6 @@ pnpm run verify:cost-snapshots -- "$BASELINE_DIST" "$EXTERNAL_ENTRY"
 ```
 
 スクリプトは既存fixtureを3設定・診断on/offで比較し、選択されたコード・Source Map・診断と、選択過程で評価した全候補のmask・byte数・失敗有無の一致を検証します。合成100 local入力と任意の実入力では、同じNodeプロセスで旧→新、新→旧を交互に5対測定し、解析等の呼び出し回数が決定論的に減ることも確認します。経過時間は保証値ではありません。依存をinstallせず実行する場合は、ビルド後に`node scripts/verify-cost-snapshots.cjs "$BASELINE_DIST" "$EXTERNAL_ENTRY"`を使えます。
-
-### 干渉グラフの同値性と性能
-
-```console
-pnpm exec vitest run test/interference.test.ts
-pnpm run verify:interference -- path/to/baseline/dist [path/to/main.lua ...]
-```
-
-単体テストでは、既存の全Lua fixtureと合成入力について、生存点由来の辺集合と完成した干渉グラフを従来のclique方式・bitset方式・自動選択で比較します。local名の再利用の有無と、一部symbolを短縮対象から除く場合も検証します。
-
-比較スクリプトには、変更前のリビジョンを別ディレクトリでビルドした`dist`を渡します。そのビルドからも依存を解決できる必要があります。通常の候補選択でfixtureのコード・Source Map・診断の一致を確認し、小さいfixture・合成入力・任意の追加entryを同じNodeプロセスでウォームアップ後に5対測定します。各対で先に実行するリビジョンを交互に変え、各対の平均時間とその中央値をJSONで表示します。小さいfixtureは各対10回ずつ実行し、その他は各対1回です。合成入力は1候補固定で測り、100 localでは通常の候補選択も測ります。400同時生存localはLuaの200 local制限を超えるストレス入力であり、実用入力の性能保証には使用しません。測定値は環境に依存するため、自動テストに時間の合否条件は設けていません。
 
 ### 文依存の遅延照会の比較
 

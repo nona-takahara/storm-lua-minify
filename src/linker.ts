@@ -1,3 +1,4 @@
+import Parser from "luaparse";
 import { Chunk } from "./ast2lua";
 
 export interface ModuleReference {
@@ -81,6 +82,25 @@ function calleeName(node: unknown): string | undefined {
     return (node as Record<string, unknown>).name as string;
   }
   return undefined;
+}
+
+/** `require("x")`・`require"x"`・`dofile`の、静的な文字列による呼び出しを見分ける。 */
+export function matchModuleCall(
+  expression: Parser.Expression,
+): ModuleReference | undefined {
+  if (
+    expression.type !== "CallExpression" &&
+    expression.type !== "StringCallExpression"
+  )
+    return undefined;
+  const kind = calleeName(expression.base);
+  if (kind !== "require" && kind !== "dofile") return undefined;
+  const moduleName = staticStringArgument(
+    expression.type === "CallExpression"
+      ? expression.arguments[0]
+      : expression.argument,
+  );
+  return moduleName === undefined ? undefined : { kind, moduleName };
 }
 
 /**

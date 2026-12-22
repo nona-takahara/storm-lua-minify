@@ -1,8 +1,11 @@
 import { describe, expect, test } from "vitest";
 import { MinifierMode } from "../src/minifier";
 import { findDifferences } from "./lib/luaEquivalence";
-import { minifyTemporaryLuaSource } from "./lib/minifierHarness";
-import { randomLuaProgram } from "./lib/randomLua";
+import {
+  minifyTemporaryLuaProject,
+  minifyTemporaryLuaSource,
+} from "./lib/minifierHarness";
+import { randomLuaProgram, randomLuaProject } from "./lib/randomLua";
 
 const MODES: readonly (readonly [string, MinifierMode])[] = [
   ["without optimizations", { optimizations: false }],
@@ -24,6 +27,26 @@ describe("randomly generated programs", () => {
           label: `seed ${String(seed)}`,
           source,
           output: minifyTemporaryLuaSource(source, mode).code,
+        };
+      });
+      expect(findDifferences(pairs)).toEqual([]);
+    },
+  );
+
+  test.each([
+    ["inline", { runtimeProfile: "stormworks" }],
+    ["-m", { runtimeProfile: "stormworks", requireWrapper: true }],
+    ["-m for plain Lua", { runtimeProfile: "lua53", requireWrapper: true }],
+  ] satisfies [string, MinifierMode][])(
+    "behave the same when split into modules (%s)",
+    { timeout: 60_000 },
+    (_label, mode) => {
+      const pairs = Array.from({ length: 25 }, (_, seed) => {
+        const { files, combined } = randomLuaProject(seed);
+        return {
+          label: `seed ${String(seed)}`,
+          source: combined,
+          output: minifyTemporaryLuaProject(files, mode).code,
         };
       });
       expect(findDifferences(pairs)).toEqual([]);
@@ -133,5 +156,33 @@ local maybe,holder=nil,{}
   test("drops parentheses that cannot change an and/or chain", () => {
     const { code } = minifyTemporaryLuaSource("return a and (b and c)", {});
     expect(code.replaceAll("\n", " ")).toBe("return a and b and c");
+  });
+});
+
+describe("a require whose value is not used", () => {
+  test.each([
+    ["a call", "out(1) return trace(2)"],
+    ["a call inside a table", "return {value=trace(2)}"],
+    ["an early return", "if out then return end out('unreachable')"],
+    ["an early return before a value", "if out then return 1 end return {}"],
+  ])("keeps the behavior of %s", (_label, source) => {
+    ["", "local unused="].forEach((prefix) => {
+      const { code } = minifyTemporaryLuaProject(
+        {
+          "main.lua": `out(0) ${prefix}require("one") out(9)`,
+          "one.lua": source,
+        },
+        { runtimeProfile: "stormworks" },
+      );
+      expect(
+        findDifferences([
+          {
+            label: prefix,
+            source: `out(0) local value=(function() ${source} end)() out(9)`,
+            output: code,
+          },
+        ]),
+      ).toEqual([]);
+    });
   });
 });

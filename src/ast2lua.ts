@@ -5,7 +5,8 @@
 import Parser, { Comment } from "luaparse";
 import { SourceNode } from "source-map";
 import { Minifier, MinifierMode } from "./minifier";
-import { staticStringArgument } from "./linker";
+import { matchModuleCall } from "./linker";
+import { bareRequireExpansion, finalReturnOf } from "./programWalk";
 import { walkExpression } from "./astWalk";
 import { KeywordLocator } from "./keywordLocator";
 import { originalNameOf } from "./transform";
@@ -54,61 +55,12 @@ const PRECEDENCE: Record<string, number> = {
   "^": 14,
 };
 
-export const IDENTIFIER_PARTS = [
-  "a",
-  "b",
-  "c",
-  "d",
-  "e",
-  "f",
-  "g",
-  "h",
-  "i",
-  "j",
-  "k",
-  "l",
-  "m",
-  "n",
-  "o",
-  "p",
-  "q",
-  "r",
-  "s",
-  "t",
-  "u",
-  "v",
-  "w",
-  "x",
-  "y",
-  "z",
-  "A",
-  "B",
-  "C",
-  "D",
-  "E",
-  "F",
-  "G",
-  "H",
-  "I",
-  "J",
-  "K",
-  "L",
-  "M",
-  "N",
-  "O",
-  "P",
-  "Q",
-  "R",
-  "S",
-  "T",
-  "U",
-  "V",
-  "W",
-  "X",
-  "Y",
-  "Z",
-  "_",
-];
+/**
+ * 名前に使う文字を、先に使う順に並べたもの。`a`から`f`は16進数の数字とも読めて、
+ * 数値の直後に置くと区切りが要る（`1 a=2`）ので、最後に回す。
+ */
+export const IDENTIFIER_PARTS =
+  "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZ_abcdefABCDEF";
 
 function wrapArray<T>(obj: T | T[]): T[] {
   if (Array.isArray(obj)) {
@@ -333,14 +285,8 @@ export class MinifyFile {
   parseAsStatementsAndFinalExpression():
     { statements: SourceNode; finalExpression: SourceNode } | undefined {
     const body = this.ast.body;
-    const last = body[body.length - 1];
-    if (
-      !last ||
-      last.type !== "ReturnStatement" ||
-      last.arguments.length !== 1
-    ) {
-      return undefined;
-    }
+    const last = finalReturnOf(body);
+    if (!last) return undefined;
 
     const statements = this.formatStatementList(body.slice(0, -1));
 
@@ -525,7 +471,7 @@ export class MinifyFile {
       return undefined;
     }
 
-    const moduleRef = this.matchModuleCallExpression(statement.init[0]);
+    const moduleRef = matchModuleCall(statement.init[0]);
     if (!moduleRef || moduleRef.kind !== "require") {
       return undefined;
     }
@@ -570,20 +516,21 @@ export class MinifyFile {
     if (this.mode.requireWrapper) {
       return undefined;
     }
-    const moduleRef = this.matchModuleCallExpression(expr);
+    const moduleRef = matchModuleCall(expr);
     if (!moduleRef || moduleRef.kind !== "require") {
       return undefined;
     }
-    // 戻り値を使わないrequireでは、依存モジュール末尾のreturn式も不要になる。
-    // return文ごと展開すると呼び出し元を途中でreturnし、後続文がある場合は
-    // 構文上も不正になるため、分離可能なら副作用を持つ先行文だけを出力する。
-    const spliced = this.minifier.splitModuleForStatementSplice(
-      moduleRef.moduleName,
+    // `return`をそのまま展開すると、呼び出し元まで終わらせてしまう。
+    const { moduleName } = moduleRef;
+    const expansion = bareRequireExpansion(
+      this.minifier.moduleBody(moduleName),
     );
-    if (spliced) {
-      return spliced.statements;
-    }
-    return this.minifier.printModuleInline(moduleRef.moduleName);
+    if (expansion.kind === "function") return undefined;
+    const spliced = this.minifier.splitModuleForStatementSplice(moduleName);
+    if (!spliced) return this.minifier.printModuleInline(moduleName);
+    if (expansion.value)
+      addStatement(spliced.statements, spliced.finalExpression);
+    return spliced.statements;
   }
 
   private formatStatement(statement: GeneratedStatement): SourceNode {
@@ -713,10 +660,24 @@ export class MinifyFile {
       if (statement.isLocal) {
         addWithSeparator(result, "function");
       }
+      const explicitSelf = this.minifier.explicitSelfOf(statement);
       if (statement.identifier) {
-        addWithSeparator(result, this.formatExpression(statement.identifier));
+        addWithSeparator(
+          result,
+          this.formatExpression(
+            explicitSelf !== undefined &&
+              statement.identifier.type === "MemberExpression"
+              ? { ...statement.identifier, indexer: "." }
+              : statement.identifier,
+          ),
+        );
       }
       addWithSeparator(result, "(");
+      if (explicitSelf !== undefined)
+        addWithSeparator(result, [
+          this.sourceNodeHelper(statement, explicitSelf, "self"),
+          ...(statement.parameters.length ? [","] : []),
+        ]);
 
       if (statement.parameters.length) {
         const parameters = statement.parameters
@@ -954,7 +915,7 @@ export class MinifyFile {
       }
       return result;
     } else if (expression.type == "CallExpression") {
-      const moduleRef = this.matchModuleCallExpression(expression);
+      const moduleRef = matchModuleCall(expression);
       if (moduleRef) {
         const replacement = this.formatModuleReference(expression, moduleRef);
         if (replacement) {
@@ -985,7 +946,7 @@ export class MinifyFile {
         this.formatExpression(expression.arguments),
       ]);
     } else if (expression.type == "StringCallExpression") {
-      const moduleRef = this.matchModuleCallExpression(expression);
+      const moduleRef = matchModuleCall(expression);
       if (moduleRef) {
         const replacement = this.formatModuleReference(expression, moduleRef);
         if (replacement) {
@@ -1186,39 +1147,6 @@ export class MinifyFile {
     return result;
   }
 
-  // require/dofileへの静的な呼び出しを検出する。実際のモジュール解決はLinkパス
-  // （Minifier.link）が事前に済ませているため、ここでは呼び出し形が
-  // require/dofile への静的文字列呼び出しかどうかを判定するだけでよい（#18）。
-  private matchModuleCall(
-    base: Parser.Expression,
-    argument: Parser.Expression | undefined,
-  ): { kind: "require" | "dofile"; moduleName: string } | undefined {
-    if (base.type !== "Identifier") {
-      return undefined;
-    }
-    if (base.name !== "require" && base.name !== "dofile") {
-      return undefined;
-    }
-    const moduleName = staticStringArgument(argument);
-    if (moduleName === undefined) {
-      return undefined;
-    }
-    return { kind: base.name, moduleName };
-  }
-
-  // CallExpression / StringCallExpression のどちらの構文でも呼べるmatchModuleCall
-  private matchModuleCallExpression(
-    expr: Parser.Expression,
-  ): { kind: "require" | "dofile"; moduleName: string } | undefined {
-    if (expr.type === "CallExpression") {
-      return this.matchModuleCall(expr.base, expr.arguments[0]);
-    }
-    if (expr.type === "StringCallExpression") {
-      return this.matchModuleCall(expr.base, expr.argument);
-    }
-    return undefined;
-  }
-
   private formatModuleReference(
     expression: Parser.Expression,
     ref: { kind: "require" | "dofile"; moduleName: string },
@@ -1245,11 +1173,9 @@ export class MinifyFile {
   }
 
   // Renameパス（#20）が解決済みシンボルテーブルをもとに割り当てた短縮名を参照する。
-  // 対応するローカルシンボルが無い場合（グローバル参照や"self"）は元の名前のまま出力する。
+  // 短縮名が無い場合は元の名前のまま出力する。
   private generateIdentifier(nameItem: Parser.Identifier): SourceNode {
-    const renamed = this.minifier
-      .getRenameResult(this.moduleName)
-      .nameOf(nameItem);
+    const renamed = this.minifier.nameOf(nameItem);
     // #8bのエイリアス化はノードの`.name`自体を書き換えるため、loc（元のソース上の
     // 位置）はそのままでもnameItem.nameはもう元の識別子名ではない。Source Mapの
     // namesフィールドには常に「元のソースで書かれていた名前」を載せる必要がある。

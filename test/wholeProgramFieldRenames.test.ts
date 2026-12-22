@@ -119,8 +119,8 @@ return first.first_long_name+first.second_long_name+second.third_long_name
 `,
       mode,
     );
-    expect(result.code).toMatch(/\{a=1,b=2\}|\{b=1,a=2\}/);
-    expect(result.code).toContain("{a=3}");
+    expect(result.code).toMatch(/\{g=1,h=2\}|\{h=1,g=2\}/);
+    expect(result.code).toContain("{g=3}");
     expectLuaProjectOutput(result, "true\t6\n");
     expect(
       result.minifier.wholeProgramFieldRenames?.reusedKeys,
@@ -129,10 +129,10 @@ return first.first_long_name+first.second_long_name+second.third_long_name
 
   test("avoids fixed-key collisions and unifies a proved multi-object base", () => {
     const collision = minifyTemporaryLuaSource(
-      `local object={a=1,long_field_name=2} return object.a+object.long_field_name`,
+      `local object={g=1,long_field_name=2} return object.g+object.long_field_name`,
       mode,
     );
-    expect(collision.code).toContain("{a=1,b=2}");
+    expect(collision.code).toContain("{g=1,h=2}");
     expectLuaProjectOutput(collision, "true\t3\n");
 
     const multiObject = minifyTemporaryLuaSource(

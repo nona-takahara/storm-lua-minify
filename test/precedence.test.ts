@@ -39,7 +39,7 @@ describe("expression precedence in minified output", () => {
       label: "bitwise-precedence",
       fixture: "bitwise-precedence",
       // Keep the assertions focused on operators rather than renamed globals.
-      mode: { requireWrapper: false, globalAliasing: false },
+      mode: { requireWrapper: false, identifierOptimizations: false },
     });
 
     // `&` binds more tightly than `|`, so only the second form needs parentheses.

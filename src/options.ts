@@ -25,6 +25,8 @@ export const optimizationOptionDefinitions = [
     name: "global-renaming",
     parent: "identifierOptimizations",
     defaultValue: false,
+    // ゲームが名前で探す関数や変数を判別できる実行環境でだけ、既定で行う。
+    defaultByRuntime: { stormworks: true },
   },
   {
     key: "fieldRenaming",
@@ -246,6 +248,15 @@ function valueFromLayer(
   return undefined;
 }
 
+function defaultValueOf(
+  definition: LeafDefinition,
+  runtimeProfile: RuntimeProfile,
+): boolean {
+  const byRuntime: Partial<Record<RuntimeProfile, boolean>> =
+    "defaultByRuntime" in definition ? definition.defaultByRuntime : {};
+  return byRuntime[runtimeProfile] ?? definition.defaultValue;
+}
+
 export function resolveMinifierMode(
   layers: OptionLayers | Readonly<MinifierMode>,
 ): ResolvedMinifierMode {
@@ -278,7 +289,7 @@ export function resolveMinifierMode(
       valueFromLayer(definition.key, cli) ??
       valueFromLayer(definition.key, config) ??
       valueFromLayer(definition.key, defaults) ??
-      definition.defaultValue;
+      defaultValueOf(definition, runtimeProfile);
   });
   optimizationOptionDefinitions
     .filter((definition) => definition.defaultValue === undefined)

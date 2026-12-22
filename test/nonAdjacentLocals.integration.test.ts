@@ -8,7 +8,8 @@ import { expectLuaProgramsOutput } from "./lib/luaProjectAssertions";
 function minify(source: string, mode: Partial<MinifierMode>): string {
   return minifyTemporaryLuaSource(
     source,
-    { requireWrapper: false, ...mode },
+    // 後ろに付け足す観測用のコードから`value`を読むので、名前を残す。
+    { requireWrapper: false, globalRenaming: false, ...mode },
     { prefix: "storm-effect-locals-test-" },
   ).code;
 }

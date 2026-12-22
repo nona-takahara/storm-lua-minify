@@ -275,10 +275,10 @@ return own.long_wrapped_field + external.long_wrapped_field`);
 
   test("never picks a new name that another field or string already uses", () => {
     const { code } = plan(`
-local t = { long_candidate = 1, a = 2, b = 3 }
-local labels = { "c", "d" }
-return t.long_candidate + t.a + t.b + #labels`);
-    expect(code).toMatch(/\.e\b|\be=/);
+local t = { long_candidate = 1, g = 2, h = 3 }
+local labels = { "i", "j" }
+return t.long_candidate + t.g + t.h + #labels`);
+    expect(code).toMatch(/\.k\b|\bk=/);
     expect(code).not.toMatch(/\bc=1/);
   });
 });
