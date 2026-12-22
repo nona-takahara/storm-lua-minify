@@ -174,14 +174,17 @@ export function walkBlockDeep(
   body: readonly Parser.Statement[],
   visitor: AstWalkVisitor,
 ): void {
+  const visit = (statements: readonly Parser.Statement[]) => {
+    statements.forEach((statement) => {
+      walkStatement(statement, deepVisitor);
+    });
+  };
   const deepVisitor: AstWalkVisitor = {
     ...visitor,
     onBlock: (nested) => {
       visitor.onBlock?.(nested);
-      walkBlockDeep(nested, visitor);
+      visit(nested);
     },
   };
-  body.forEach((statement) => {
-    walkStatement(statement, deepVisitor);
-  });
+  visit(body);
 }

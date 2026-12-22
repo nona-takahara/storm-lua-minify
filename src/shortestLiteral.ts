@@ -1,9 +1,8 @@
 import Parser from "luaparse";
 import { decodeLuaStringLiteral } from "./luaString";
 
-const encoder = new TextEncoder();
 /** 出力したときのバイト数。 */
-export const utf8Length = (text: string): number => encoder.encode(text).length;
+export const utf8Length = (text: string): number => Buffer.byteLength(text);
 
 /** 同じ長さなら先の候補を残す。元の表記を先頭に置けば、伸びることがない。 */
 function shortest(candidates: readonly string[]): string {

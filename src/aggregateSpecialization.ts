@@ -755,7 +755,10 @@ function indexNodes(
     if (!value || typeof value !== "object") return;
     index.set(value, module);
     if (Array.isArray(value)) value.forEach(visit);
-    else Object.values(value).forEach(visit);
+    else
+      Object.entries(value).forEach(([key, child]) => {
+        if (key !== "loc" && key !== "range") visit(child);
+      });
   };
   visit(body);
 }
