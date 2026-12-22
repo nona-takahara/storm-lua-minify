@@ -141,8 +141,6 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 
 ### 個別スイッチ
 
-<<<<<<< HEAD
-
 | スイッチ                               | 既定                             | 説明                                                                              |
 | -------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------- |
 | `local-renaming`                       | ON                               | local名を短くします                                                               |
@@ -170,35 +168,6 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `unused-function-removal`              | ON                               | 未使用のlocal関数を取り除きます                                                   |
 | `unused-field-initializer-removal`     | ON                               | 読み取られないfieldの初期化を取り除きます                                         |
 | `unused-export-removal`                | ON                               | entryから到達できないmodule exportを取り除きます                                  |
-| =======                                |
-| スイッチ                               | 既定                             | 説明                                                                              |
-| -------------------------------------- | -------------------------------- | ------------------------------------------------------------                      |
-| `local-renaming`                       | ON                               | local名を短くします                                                               |
-| `local-name-reuse`                     | ON                               | 生存期間が重ならないlocalで同じ名前を再利用します                                 |
-| `global-renaming`                      | **OFF**                          | 内部で使うglobal名を短くします（※1）                                              |
-| `field-renaming`                       | ON                               | 安全に変更できるfield名を短くします                                               |
-| `global-aliasing`                      | ON                               | よく使う外部のglobalに、短い別名を付けます                                        |
-| `member-aliasing`                      | `lua53`: OFF<br>`stormworks`: ON | `screen.drawText`など、よく使うAPIの関数に短い別名を付けます                      |
-| `literal-aliasing`                     | ON                               | 同じ長い文字列や数値を何度も書くとき、短い別名にまとめます                        |
-| `local-declaration-merging`            | ON                               | 連続するlocal宣言をまとめます                                                     |
-| `local-declaration-hoisting`           | ON                               | local宣言を移動してまとめやすくします                                             |
-| `table-read-merging`                   | ON                               | tableを読み取るlocal宣言をまとめます                                              |
-| `field-sensitive-table-effects`        | ON                               | tableへの書き込みの影響をfield単位で判定します                                    |
-| `local-inlining`                       | ON                               | 一度しか参照しないlocalをインライン展開します                                     |
-| `block-simplification`                 | ON                               | デッドコードや、不要な`do ... end`、`return`を取り除きます                        |
-| `constant-expression-evaluation`       | ON                               | 定数だけの式を、短くなるときだけ事前に計算します                                  |
-| `local-constant-propagation`           | ON                               | 再代入されないlocalの定数を参照先へ伝えます                                       |
-| `interprocedural-constant-propagation` | ON                               | 関数の呼び出しを越えて定数を伝えます                                              |
-| `parameter-pruning`                    | ON                               | 使われない関数parameterを取り除きます                                             |
-| `function-inlining`                    | ON                               | 短くなるときに、関数呼び出しをインライン展開します                                |
-| `function-specialization`              | ON                               | 呼び出し方に合わせて関数を特殊化します                                            |
-| `field-value-propagation`              | ON                               | 安定したfieldの値を参照先へ伝えます                                               |
-| `unused-local-removal`                 | ON                               | 未使用のlocalを取り除きます                                                       |
-| `unused-function-removal`              | ON                               | 未使用のlocal関数を取り除きます                                                   |
-| `unused-field-initializer-removal`     | ON                               | 読み取られないfieldの初期化を取り除きます                                         |
-| `unused-export-removal`                | ON                               | entryから到達できないmodule exportを取り除きます                                  |
-
-> > > > > > > claude/dazzling-lovelace-mzie9x-8-inlining
 
 安全性の条件を満たさない候補は、スイッチが有効でも実行されません。
 
