@@ -98,12 +98,17 @@ storm-lua-minify --init-stormworks script.lua
 | `--init-stormworks` | Stormworks    | `stormworks`      |
 | `--init`            | 通常のLua 5.3 | `lua53`           |
 
-作った設定ファイルでは`global-renaming`が有効です。`never-rename-globals`には、`script.lua`と`require`先で代入しているglobalの名前が、すべて入ります。このままでは、globalの名前は1つも変わりません。**短くしてよい名前だけを、一覧から消してください。** `onTick`のように、ゲームが使う名前は残します。
+作った設定ファイルでは`global-renaming`が有効です。`never-rename-globals`には、次の名前が順に入ります。
+
+1. `--init-stormworks`では、ゲームが使う名前（`onTick`、`onDraw`、`httpReply`、`g_savedata`など）。
+2. `script.lua`と`require`先で代入しているglobalの、残りの名前。
+
+このままでは、globalの名前は1つも変わりません。**2の中から、短くしてよい名前だけを消してください。**
 
 - 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
 - ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
 - 同じ名前のファイルが既にあるときは、上書きせずにエラーになります。
-- あとからglobalを増やしても、設定ファイルには追加されません。ゲームが使う名前を増やしたときは、自分で一覧に加えてください。
+- あとから増やしたglobalは、設定ファイルに追加されません。別のプログラムからも使う名前なら、自分で一覧に加えてください。
 
 ### Stormworksのproperty呼び出し
 
@@ -196,7 +201,7 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 
 `global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。代入せずに読むだけのglobalは短くしません。
 
-**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** このツールは、ゲームが使う名前の一覧を内蔵していません。次の名前は、必ず保護を指定してください。
+**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** 圧縮するときは、ゲームが使う名前かどうかを判定しません。次の名前は、必ず保護を指定してください。
 
 - ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）。
 - ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。

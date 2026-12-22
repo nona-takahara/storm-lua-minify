@@ -3,9 +3,9 @@
 // 実行環境ごとのひな形は`profiles`のJSONに置く。中身は設定ファイルと同じ形で、
 // ここへ、コマンドで指定されたオプションと保護する名前を書き足す。
 //
-// ゲームが使う名前の一覧は内蔵していないので、どのグローバルを短くしてよいかは
-// 分からない。プログラムが代入している名前をすべて保護する設定から始め、短くしてよい
-// 名前をユーザーに消してもらう。
+// ゲームが使う名前は、圧縮の処理ではなく、ひな形だけが知っている。ひな形に無い名前にも、
+// 別のプログラムから使うものがあるかもしれない。そこで、プログラムが代入している名前を
+// すべて保護する設定から始め、短くしてよい名前をユーザーに消してもらう。
 import { Command } from "commander";
 import lua53 from "./profiles/lua53.json";
 import stormworks from "./profiles/stormworks.json";
@@ -47,7 +47,12 @@ export function createConfiguration(
     ...template,
     ...given,
     "never-rename-globals": [
-      ...new Set([...namesOf(template), ...namesOf(given), ...assignedGlobals]),
-    ].sort(),
+      ...new Set([
+        ...namesOf(template),
+        ...namesOf(given),
+        // 消す候補を探しやすいよう、ひな形に無い名前を後ろにまとめる。
+        ...[...assignedGlobals].sort(),
+      ]),
+    ],
   };
 }

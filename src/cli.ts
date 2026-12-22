@@ -154,8 +154,8 @@ function initialize(profile: SetupProfile, outputPath: string): void {
   );
   console.log(
     `Created ${outputPath} (runtime-profile: ${String(configuration["runtime-profile"])}).\n` +
-      "never-rename-globals lists every global the program assigns. " +
-      "Remove the names that may be shortened, and keep the names the game " +
-      "or other programs use.",
+      "never-rename-globals ends with the globals the program assigns. " +
+      "Remove the names that may be shortened, and keep the names " +
+      "other programs use.",
   );
 }

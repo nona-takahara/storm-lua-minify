@@ -216,15 +216,13 @@ describe("creating a configuration file", () => {
     );
     const name = "storm-lua-minify.json";
     const configuration = readConfiguration(project.directory, name);
+    const gameNames = setupProfiles.stormworks["never-rename-globals"];
+    expect(gameNames).toEqual(
+      expect.arrayContaining(["g_savedata", "httpReply", "onDraw", "onTick"]),
+    );
     expect(configuration).toEqual({
-      "runtime-profile": "stormworks",
-      "global-renaming": true,
-      "never-rename-globals": [
-        "g_savedata",
-        "longCounter",
-        "longHelperName",
-        "onTick",
-      ],
+      ...setupProfiles.stormworks,
+      "never-rename-globals": [...gameNames, "longCounter", "longHelperName"],
     });
 
     const minify = () => {
@@ -246,7 +244,7 @@ describe("creating a configuration file", () => {
       path.join(project.directory, name),
       JSON.stringify({
         ...configuration,
-        "never-rename-globals": ["g_savedata", "onTick"],
+        "never-rename-globals": gameNames,
       }),
     );
     const shortened = minify();
@@ -274,11 +272,10 @@ describe("creating a configuration file", () => {
       "source-mapping-url-style": "strict",
       "never-rename-fields": ["id"],
       "never-rename-globals": [
-        "g_savedata",
+        ...setupProfiles.stormworks["never-rename-globals"],
+        "shared",
         "longCounter",
         "longHelperName",
-        "onTick",
-        "shared",
       ],
     });
     expect(
