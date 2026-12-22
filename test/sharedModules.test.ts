@@ -11,6 +11,7 @@ const minify = (
     requireWrapper: false,
     runtimeProfile: "stormworks",
     requiredWhitespace: " ",
+    moduleSharing: true,
     ...mode,
   }).code.replaceAll("\n", " ");
 
@@ -42,10 +43,10 @@ describe("同じモジュールを何か所でも読み込むとき", () => {
     });
   });
 
-  test("切れば、展開した場所ごとに出力する", () => {
+  test("指定しなければ、展開した場所ごとに出力する", () => {
     const code = minify(
       { "main.lua": MAIN, "counter.lua": COUNTER },
-      { moduleSharing: false, literalAliasing: false },
+      { moduleSharing: undefined, literalAliasing: false },
     );
     expect(occurrences(code, '"module"')).toBe(2);
     expect(executeLua(code).stdout).toBe(EXPECTED);

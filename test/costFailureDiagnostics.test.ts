@@ -62,6 +62,8 @@ describe("cost gate failure diagnostics", () => {
             const result = minifyLuaProject(project, {
               runtimeProfile: "stormworks",
               requireWrapper: false,
+              // 注入先の候補は、すべての変換が有効なときにだけ現れる。
+              moduleSharing: true,
               collectOptimizationDiagnostics,
             });
             expect(injected).toBe(true);

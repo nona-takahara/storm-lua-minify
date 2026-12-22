@@ -44,6 +44,7 @@ describe("randomly generated programs", () => {
           source: combined,
           output: minifyTemporaryLuaProject(files, {
             runtimeProfile: "stormworks",
+            moduleSharing: true,
           }).code,
         };
       });

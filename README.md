@@ -19,7 +19,7 @@ npx storm-lua-minify script.lua
 - オプションを設定しないと `require` / `dofile` 先を呼び出し位置へ直接展開する、Stormworks向けLuaを外部で作成する場合に馴染みのある方式となります。
   - ただし、実装上の制約により、文中で `require` を使用するとfunctionで包んで展開されることがあるので注意してください。
   - 同じモジュールを複数箇所で`require`すると、そのたびに本体を実行します。標準のLuaと違い、結果をキャッシュしません。
-  - 複数箇所で`require`するモジュールは、短くなる場合だけ、本体を先頭の関数に一度だけ出力し、`require`の箇所から呼び出します。本体を実行する回数と順序は変わりません。必ずその場に展開させたいときは、`--no-module-sharing`を指定してください。
+  - `--module-sharing`を指定すると、複数箇所で`require`するモジュールのうち短くなるものは、本体を先頭の関数に一度だけ出力し、`require`の箇所から呼び出します。本体を実行する回数と順序は変わりません。
 - `-m` / `--require-wrapper`は、`require`の挙動を通常のLuaに近づけます。
   - 冒頭に`require`関数を定義し、モジュールはそこに展開されます。
 
@@ -163,7 +163,7 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `parameter-pruning`                    | ON                               | 使われない関数parameterを取り除きます                                             |
 | `function-inlining`                    | ON                               | 短くなるときに、関数呼び出しをインライン展開します                                |
 | `function-specialization`              | ON                               | 呼び出し方に合わせて関数を特殊化します                                            |
-| `module-sharing`                       | ON                               | 複数箇所で`require`するモジュールの本体を、一度だけ出力します。`-m`では働きません |
+| `module-sharing`                       | **OFF**                          | 複数箇所で`require`するモジュールの本体を、一度だけ出力します。`-m`では働きません |
 | `field-value-propagation`              | ON                               | 安定したfieldの値を参照先へ伝えます                                               |
 | `unused-local-removal`                 | ON                               | 未使用のlocalを取り除きます                                                       |
 | `unused-function-removal`              | ON                               | 未使用のlocal関数を取り除きます                                                   |

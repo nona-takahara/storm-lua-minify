@@ -31,6 +31,8 @@ test("a failed optimization trial still produces a functioning program", () => {
   const { code } = minifyTemporaryLuaSource(source, {
     runtimeProfile: "stormworks",
     requireWrapper: false,
+    // 注入先の候補は、すべての変換が有効なときにだけ現れる。
+    moduleSharing: true,
   });
   // Verify the fixture exercised recovery; do not require a shorter artifact.
   expect(injected).toBe(true);
