@@ -153,8 +153,8 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `local-declaration-hoisting`           | ON                               | local宣言を移動してまとめやすくします                        |
 | `table-read-merging`                   | ON                               | tableを読み取るlocal宣言をまとめます                         |
 | `field-sensitive-table-effects`        | ON                               | tableへの書き込みの影響をfield単位で判定します               |
-| `local-inlining`                       | ON                               | 一度しか使わないlocalを、使う場所へ直接書きます              |
-| `block-simplification`                 | ON                               | 実行されない`if`や、不要な`do ... end`、`return`を減らします |
+| `local-inlining`                       | ON                               | 一度しか参照しないlocalをインライン展開します                |
+| `block-simplification`                 | ON                               | デッドコードや、不要な`do ... end`、`return`を取り除きます   |
 | `constant-expression-evaluation`       | ON                               | 定数だけの式を、短くなるときだけ事前に計算します             |
 | `local-constant-propagation`           | ON                               | 再代入されないlocalの定数を参照先へ伝えます                  |
 | `interprocedural-constant-propagation` | ON                               | 関数の呼び出しを越えて定数を伝えます                         |
