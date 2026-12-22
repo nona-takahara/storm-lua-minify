@@ -363,4 +363,24 @@ return exports
     );
     expect(result.code).not.toContain("exports.dead=1");
   });
+
+  test.each([
+    ["a call", `one.unused=tostring(two["used"])`],
+    ["an operator", `one.unused=two.used<3`],
+    [
+      "another definition of the same field",
+      `one.unused=two.used one.unused=print()`,
+    ],
+  ])("keeps fields read by %s that stays in the output", (_name, source) => {
+    const result = minifyTemporaryLuaProject(
+      {
+        "main.lua": `local one,two=require("one"),require("two") ${source} return 1`,
+        "one.lua": "return {}",
+        "two.lua": "return {used=2,dead=5}",
+      },
+      mode,
+    );
+    expect(result.code).toContain("used=2");
+    expect(result.code).not.toContain("dead=5");
+  });
 });
