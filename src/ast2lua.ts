@@ -10,6 +10,7 @@ import { KeywordLocator } from "./keywordLocator";
 import { originalNameOf } from "./transform";
 import { isPreservedComment } from "./sourceMetadata";
 import { GeneratedStatement } from "./generatedAst";
+import { isTruncated } from "./truncatedCall";
 
 export type Chunk = Parser.Chunk & {
   globals?: (Parser.Base<"Identifer"> & {
@@ -284,6 +285,25 @@ function insertSeparator(
   return isNeedSeparator(a.toString(), b.toString()) ? separator : undefined;
 }
 
+/**
+ * 文を並べる。`(`で始まる文を式の直後に置くと、直前の式への呼び出しとして
+ * 読まれるため、その境界にだけ`;`を入れる。
+ */
+function addStatement(
+  result: SourceNode,
+  statement: SourceNode,
+  startsWithParenthesis = statement.toString().startsWith("("),
+) {
+  const before = result.toString();
+  if (
+    startsWithParenthesis &&
+    /[\w)\]}"']$/.test(before) &&
+    !/(?:^|\W)(?:end|break)$/.test(before)
+  )
+    result.add(";");
+  addWithSeparator(result, statement, "\n");
+}
+
 export class MinifyFile {
   private fileName: string;
   private moduleName: string;
@@ -485,7 +505,8 @@ export class MinifyFile {
             "\n",
           ]);
         });
-      statementNode.add(this.formatStatement(statement));
+      const formatted = this.formatStatement(statement);
+      statementNode.add(formatted);
       (sourceStatement ? metadata.trailingOf(sourceStatement) : [])
         .filter(isPreservedComment)
         .forEach((comment) => {
@@ -496,7 +517,7 @@ export class MinifyFile {
             "\n",
           ]);
         });
-      addWithSeparator(result, statementNode, "\n");
+      addStatement(result, statementNode, formatted.toString().startsWith("("));
     });
     return result;
   }
@@ -543,8 +564,10 @@ export class MinifyFile {
     addWithSeparator(result, spliced.statements);
     if (isLocal) {
       addWithSeparator(result, "local");
+      addWithSeparator(result, targetNode);
+    } else {
+      addStatement(result, targetNode);
     }
-    addWithSeparator(result, targetNode);
     addWithSeparator(result, "=");
     addWithSeparator(result, spliced.finalExpression);
     return result;
@@ -595,12 +618,8 @@ export class MinifyFile {
     }
     if (statement.type == "AssignmentStatement") {
       // left-hand side
-      const variables = statement.variables
-        .map((variable) => [this.formatExpression(variable), ","])
-        .flat();
-      const inits = statement.init
-        .map((init) => [this.formatExpression(init), ","])
-        .flat();
+      const variables = this.formatExpressionList(statement.variables);
+      const inits = this.formatExpressionList(statement.init);
 
       const result = this.sourceNodeHelper(
         statement,
@@ -613,9 +632,7 @@ export class MinifyFile {
       );
       return result;
     } else if (statement.type == "LocalStatement") {
-      const variables = statement.variables
-        .map((variable) => [this.formatExpression(variable), ","])
-        .flat();
+      const variables = this.formatExpressionList(statement.variables);
       const result = this.sourceNodeHelper(statement, "local");
       addWithSeparator(
         result,
@@ -623,9 +640,7 @@ export class MinifyFile {
       );
 
       if (statement.init.length) {
-        const inits = statement.init
-          .map((init) => [this.formatExpression(init), ","])
-          .flat();
+        const inits = this.formatExpressionList(statement.init);
 
         addWithSeparator(result, "=");
         addWithSeparator(
@@ -683,9 +698,7 @@ export class MinifyFile {
     } else if (statement.type == "ReturnStatement") {
       const result = this.sourceNodeHelper(statement, "return");
       if (statement.arguments.length) {
-        const returns = statement.arguments
-          .map((argument) => [this.formatExpression(argument), ","])
-          .flat();
+        const returns = this.formatExpressionList(statement.arguments);
         addWithSeparator(result, returns.slice(0, -1));
       }
       return result;
@@ -740,9 +753,7 @@ export class MinifyFile {
       const variables = statement.variables
         .map((variable) => [this.generateIdentifier(variable), ","])
         .flat();
-      const iterators = statement.iterators
-        .map((iterator) => [this.formatExpression(iterator), ","])
-        .flat();
+      const iterators = this.formatExpressionList(statement.iterators);
       addWithSeparator(result, variables.slice(0, -1));
       addWithSeparator(result, "in");
       addWithSeparator(result, iterators.slice(0, -1));
@@ -879,8 +890,9 @@ export class MinifyFile {
         currentPrecedence < options.precedence ||
         (currentPrecedence == options.precedence &&
           associativity != options.direction &&
-          options.parent != "+" &&
-          !(options.parent == "*" && (operator == "/" || operator == "*")))
+          // 短絡評価だけは、どちらに結合しても評価順も結果も同じになる。
+          // `+`や`*`は、浮動小数点では結合の順で結果が変わるため括弧を残す。
+          expression.type != "LogicalExpression")
       ) {
         return this.sourceNodeHelper(
           expression,
@@ -945,9 +957,7 @@ export class MinifyFile {
           return replacement;
         }
       }
-      const args = expression.arguments
-        .map((arg) => [this.formatExpression(arg), ","])
-        .flat();
+      const args = this.formatExpressionList(expression.arguments);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
         "(",
@@ -956,7 +966,7 @@ export class MinifyFile {
       ]);
     } else if (expression.type == "TableCallExpression") {
       return this.sourceNodeHelper(expression, [
-        this.formatExpression(expression.base),
+        this.formatBase(expression.base),
         this.formatExpression(expression.arguments),
       ]);
     } else if (expression.type == "StringCallExpression") {
@@ -968,15 +978,13 @@ export class MinifyFile {
         }
       }
       return this.sourceNodeHelper(expression, [
-        this.formatExpression(expression.base),
+        this.formatBase(expression.base),
         this.formatExpression(expression.argument),
       ]);
     } else if (expression.type == "IndexExpression") {
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
-        "[",
-        this.formatExpression(expression.index),
-        "]",
+        ...this.formatBracketedKey(expression.index),
       ]);
     } else if (expression.type == "MemberExpression") {
       const fieldRename = this.minifier.getFieldRename(expression.identifier);
@@ -1027,11 +1035,10 @@ export class MinifyFile {
             return this.sourceNodeHelper(
               field,
               [
-                this.sourceNodeHelper(undefined, [
-                  "[",
-                  this.formatExpression(field.key),
-                  "]",
-                ]),
+                this.sourceNodeHelper(
+                  undefined,
+                  this.formatBracketedKey(field.key),
+                ),
                 "=",
                 this.formatExpression(field.value),
                 comma,
@@ -1040,9 +1047,12 @@ export class MinifyFile {
               ),
             );
           } else if (field.type == "TableValue") {
-            return [this.formatExpression(field.value), comma].filter(
-              (p): p is Exclude<typeof p, undefined> => p !== undefined,
-            );
+            return [
+              comma
+                ? this.formatExpression(field.value)
+                : this.formatLastExpression(field.value),
+              comma,
+            ].filter((p): p is Exclude<typeof p, undefined> => p !== undefined);
           } else {
             // at this point, `field.type == 'TableKeyString'`
             // TODO: keep track of nested scopes (#18)
@@ -1077,6 +1087,34 @@ export class MinifyFile {
         "Unknown expression type: `" + JSON.stringify(expression) + "`",
       );
     }
+  }
+
+  /** `t[...]`と`{[...]=}`のキー。`[[`が長い文字列の開始と読まれるのを防ぐ。 */
+  private formatBracketedKey(key: Parser.Expression): (string | SourceNode)[] {
+    const formatted = this.formatExpression(key);
+    return formatted.toString().startsWith("[")
+      ? ["[ ", formatted, "]"]
+      : ["[", formatted, "]"];
+  }
+
+  /** 式の並びを、末尾にも`,`を付けた断片の列で返す。 */
+  private formatExpressionList(
+    expressions: readonly Parser.Expression[],
+  ): (string | SourceNode)[] {
+    return expressions.flatMap((expression, index) => [
+      index === expressions.length - 1
+        ? this.formatLastExpression(expression)
+        : this.formatExpression(expression),
+      ",",
+    ]);
+  }
+
+  /** 並びの末尾では、括弧の有無で受け渡す値の個数が変わる。 */
+  private formatLastExpression(expression: Parser.Expression): SourceNode {
+    const formatted = this.formatExpression(expression);
+    return isTruncated(expression)
+      ? this.sourceNodeHelper(expression, ["(", formatted, ")"])
+      : formatted;
   }
 
   /**
