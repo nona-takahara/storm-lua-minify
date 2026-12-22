@@ -245,7 +245,8 @@ export function planStatementSchedule(
           candidate.symbol.name,
           options.facts,
         ) ||
-        run.some((prior) => prior.symbol.name === candidate.symbol.name)
+        run.some((prior) => prior.symbol.name === candidate.symbol.name) ||
+        (run.length > 0 && readsOuterVariableOfSameName(candidate, options))
       ) {
         flush("binding-shadow-hazard");
       }
@@ -819,6 +820,23 @@ function widensOverNameReference(
     }
   }
   return false;
+}
+
+/**
+ * `local x=x+1`の右辺は外側の`x`を読む。宣言だけを前へ出して`x=x+1`にすると、
+ * 右辺が新しい`x`を読んでしまう。
+ */
+function readsOuterVariableOfSameName(
+  candidate: Candidate,
+  options: StatementSchedulerOptions,
+): boolean {
+  return options.facts
+    .operationsWithin(candidate.statement)
+    .some(
+      (operation) =>
+        nameOf(operation) === candidate.symbol.name &&
+        symbolOf(operation) !== candidate.symbol,
+    );
 }
 
 function symbolOf(operation: OptimizerOperation): Symbol | undefined {
