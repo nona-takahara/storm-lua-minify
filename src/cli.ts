@@ -9,7 +9,11 @@ import { createCliProgram } from "./cliOptions";
 import { loadConfiguration } from "./config";
 import { MinifierMode, resolveMinifierMode } from "./options";
 import { CliProgress, progressEnabled } from "./cliProgress";
-import { createConfiguration, DEFAULT_CONFIGURATION_FILE } from "./setup";
+import {
+  createConfiguration,
+  DEFAULT_CONFIGURATION_FILE,
+  SetupProfile,
+} from "./setup";
 
 const program = createCliProgram();
 
@@ -27,6 +31,7 @@ const luaparseSetting: Partial<Options> = {
 type CliOptions = Omit<MinifierMode, "requiredWhitespace"> & {
   config?: string;
   init?: boolean;
+  initStormworks?: boolean;
   neverRenameGlobal?: string[];
   neverRenameField?: string[];
   progress?: boolean;
@@ -37,6 +42,7 @@ type CliOptions = Omit<MinifierMode, "requiredWhitespace"> & {
 const {
   config: configPath,
   init,
+  initStormworks,
   neverRenameGlobal,
   neverRenameField,
   progress: progressOption,
@@ -52,8 +58,11 @@ if (neverRenameField !== undefined)
 if (requiredWhitespace !== undefined)
   cliMode.requiredWhitespace = requiredWhitespace === "space" ? " " : "\n";
 
-if (init) {
-  initialize(configPath ?? DEFAULT_CONFIGURATION_FILE);
+if (init || initStormworks) {
+  initialize(
+    initStormworks ? "stormworks" : "lua53",
+    configPath ?? DEFAULT_CONFIGURATION_FILE,
+  );
   process.exit();
 }
 
@@ -123,9 +132,11 @@ luaFiles.forEach((fileName, fileIndex) => {
 });
 
 /** 入力ファイルを調べて設定ファイルを作る。既にあるファイルは上書きしない。 */
-function initialize(outputPath: string): void {
+function initialize(profile: SetupProfile, outputPath: string): void {
   if (luaFiles.length === 0)
-    program.error("error: --init needs at least one Lua input file");
+    program.error(
+      "error: creating a configuration file needs at least one Lua input file",
+    );
   const missing = luaFiles.find((fileName) => !fs.existsSync(fileName));
   if (missing !== undefined) program.error(`error: No such file: ${missing}`);
   if (fs.existsSync(outputPath))
@@ -135,14 +146,14 @@ function initialize(outputPath: string): void {
   const names = luaFiles.flatMap((fileName) => [
     ...new Minifier(fileName, luaparseSetting, cliMode).assignedGlobals(),
   ]);
-  const configuration = createConfiguration(program, names);
+  const configuration = createConfiguration(profile, program, names);
   fs.writeFileSync(
     outputPath,
     JSON.stringify(configuration, undefined, 2) + "\n",
     { flag: "wx" },
   );
   console.log(
-    `Created ${outputPath}.\n` +
+    `Created ${outputPath} (runtime-profile: ${String(configuration["runtime-profile"])}).\n` +
       "never-rename-globals lists every global the program assigns. " +
       "Remove the names that may be shortened, and keep the names the game " +
       "or other programs use.",

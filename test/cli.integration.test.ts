@@ -2,6 +2,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, test } from "vitest";
+import { parseConfiguration } from "../src/config";
+import { setupProfiles } from "../src/setup";
 import { createTemporaryLuaProject } from "./lib/minifierHarness";
 import { expectLuaProjectOutput } from "./lib/luaProjectAssertions";
 
@@ -188,7 +190,7 @@ describe("CLI configuration and output contract", () => {
   });
 });
 
-describe("--init", () => {
+describe("creating a configuration file", () => {
   const files = {
     "main.lua": `
       require("helper")
@@ -206,7 +208,7 @@ describe("--init", () => {
 
   test("lists every assigned global and changes no name until one is removed", () => {
     const project = createTemporaryLuaProject(files);
-    const result = runCli(project.directory, ["--init", "main.lua"]);
+    const result = runCli(project.directory, ["--init-stormworks", "main.lua"]);
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
     expect(fs.existsSync(path.join(project.directory, "main.min.lua"))).toBe(
@@ -256,7 +258,7 @@ describe("--init", () => {
   test("keeps the other options given on the command line", () => {
     const project = createTemporaryLuaProject(files);
     const result = runCli(project.directory, [
-      ...["--init", "--config", "custom.json", "-m", "--progress"],
+      ...["--init-stormworks", "--config", "custom.json", "-m", "--progress"],
       ...["--runtime-profile", "lua53", "--required-whitespace", "lf"],
       ...["--no-function-inlining", "--source-mapping-url-style", "strict"],
       ...["--never-rename-global", "shared", "--never-rename-field", "id"],
@@ -284,6 +286,21 @@ describe("--init", () => {
     ).toBe(0);
   });
 
+  test("targets plain Lua with --init", () => {
+    const project = createTemporaryLuaProject(files);
+    expect(runCli(project.directory, ["--init", "main.lua"]).status).toBe(0);
+    expect(
+      readConfiguration(project.directory, "storm-lua-minify.json"),
+    ).toMatchObject({ "runtime-profile": "lua53", "global-renaming": true });
+  });
+
+  test.each(Object.entries(setupProfiles))(
+    "has a valid template for %s",
+    (name, template) => {
+      expect(parseConfiguration(template).mode.runtimeProfile).toBe(name);
+    },
+  );
+
   test("combines the names of every input file", () => {
     const project = createTemporaryLuaProject({
       "one.lua": "first=1 shared=1",
@@ -299,6 +316,7 @@ describe("--init", () => {
 
   test.each([
     ["an existing file", ["main.lua"], { "storm-lua-minify.json": "keep" }],
+    ["both targets", ["--init-stormworks", "main.lua"], {}],
     ["no input files", [], {}],
     ["a missing input file", ["main.lua", "missing.lua"], {}],
     ["invalid Lua", ["broken.lua"], { "broken.lua": "local =" }],

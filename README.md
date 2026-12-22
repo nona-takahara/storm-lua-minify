@@ -87,15 +87,20 @@ storm-lua-minify --config storm-lua-minify.json --no-function-inlining script.lu
 
 #### 設定ファイルを作る
 
-`--init`を付けると、圧縮する代わりに、`storm-lua-minify.json`を作ります。
+`--init-stormworks`または`--init`を付けると、圧縮する代わりに、`storm-lua-minify.json`を作ります。
 
 ```console
-storm-lua-minify --init script.lua
+storm-lua-minify --init-stormworks script.lua
 ```
+
+| オプション          | 対象          | `runtime-profile` |
+| ------------------- | ------------- | ----------------- |
+| `--init-stormworks` | Stormworks    | `stormworks`      |
+| `--init`            | 通常のLua 5.3 | `lua53`           |
 
 作った設定ファイルでは`global-renaming`が有効です。`never-rename-globals`には、`script.lua`と`require`先で代入しているglobalの名前が、すべて入ります。このままでは、globalの名前は1つも変わりません。**短くしてよい名前だけを、一覧から消してください。** `onTick`のように、ゲームが使う名前は残します。
 
-- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init -m script.lua`では、`"require-wrapper": true`が入ります。
+- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
 - ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
 - 同じ名前のファイルが既にあるときは、上書きせずにエラーになります。
 - あとからglobalを増やしても、設定ファイルには追加されません。ゲームが使う名前を増やしたときは、自分で一覧に加えてください。
@@ -197,7 +202,7 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 - ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。
 - このツールで圧縮しない別のプログラムからも使う名前。
 
-`--init`を使うと、代入しているglobalの一覧から設定ファイルを作れます。自分で指定する場合、コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
+`--init-stormworks`または`--init`を使うと、代入しているglobalの一覧から設定ファイルを作れます。自分で指定する場合、コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
 
 ```console
 storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua

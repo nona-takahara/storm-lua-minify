@@ -28,11 +28,17 @@ export function createCliProgram(): Command {
     .argument("[files...]", "Lua input files")
     .option(
       "--config <path>",
-      "JSON configuration file (with --init, the file to create)",
+      "JSON configuration file (with --init or --init-stormworks, the file to create)",
     )
     .option(
       "--init",
-      "Create a configuration file that protects every global the input files assign, without minifying",
+      "Create a configuration file for plain Lua 5.3 instead of minifying; it protects every global the input files assign",
+    )
+    .addOption(
+      new Option(
+        "--init-stormworks",
+        "Same as --init, for Stormworks",
+      ).conflicts("init"),
     )
     .addOption(
       new Option("--runtime-profile <profile>", "Target runtime semantics")
