@@ -668,7 +668,13 @@ export class Minifier {
               this.wholeProgramObjectsValue,
               this.entryModule,
               (moduleName) => this.getSourceMetadata(moduleName),
-              { neverRenameFields: this.mode.neverRenameFields },
+              {
+                neverRenameFields: this.mode.neverRenameFields,
+                externalGlobals: new Set([
+                  ...(this.mode.neverRenameGlobals ?? []),
+                  ...this.annotationProtectedGlobals(),
+                ]),
+              },
             )
           : planWholeProgramFieldRenames(
               this.wholeProgramObjectsValue,

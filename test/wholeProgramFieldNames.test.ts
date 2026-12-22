@@ -207,6 +207,55 @@ return read()`);
     expect(code).toContain("long_saved_setting");
   });
 
+  describe("a global that outside code reads or writes", () => {
+    const source = `
+savedata = { long_saved_setting = 1 }
+savedata.long_added_later = 2
+local function update(data) data.long_through_argument = 3 end
+update(savedata)
+local own = { long_own_field = 4 }
+return savedata.long_saved_setting + own.long_own_field`;
+    const names = [
+      "long_saved_setting",
+      "long_added_later",
+      "long_through_argument",
+    ];
+
+    test("shares its keys when it is declared by option or annotation", () => {
+      for (const { code } of [
+        plan(source, { neverRenameGlobals: new Set(["savedata"]) }),
+        plan(`--@storm export${source}`),
+      ]) {
+        for (const name of names) expect(code).toContain(name);
+        expect(code).not.toContain("long_own_field");
+      }
+    });
+
+    test("is not known to the tool otherwise, whatever its name", () => {
+      const { code } = plan(source.replaceAll("savedata", "g_savedata"));
+      for (const name of names) expect(code).not.toContain(name);
+    });
+
+    test("does not affect tables passed to or returned from a declared function", () => {
+      const { code } = plan(
+        `
+function onEvent(event) return { long_result_field = event.long_event_field } end
+return onEvent({ long_event_field = 1 }).long_result_field`,
+        { neverRenameGlobals: new Set(["onEvent"]) },
+      );
+      expect(code).not.toContain("long_event_field");
+      expect(code).not.toContain("long_result_field");
+    });
+  });
+
+  test("shortens names used by a game API unless they are declared", () => {
+    const source = `local own = { vehicle_id = 1 } return own.vehicle_id`;
+    expect(plan(source).code).not.toContain("vehicle_id");
+    expect(
+      plan(source, { neverRenameFields: new Set(["vehicle_id"]) }).code,
+    ).toContain("vehicle_id");
+  });
+
   test("protects only the annotated statement, not the whole function body", () => {
     const { code } = plan(`
 --@storm export

@@ -24,8 +24,13 @@ const RUN_ONLY = new Set([
   "progress",
 ]);
 
-const namesOf = (configuration: Record<string, unknown>) =>
-  (configuration["never-rename-globals"] ?? []) as readonly string[];
+/** ひな形とコマンドの両方で指定できる、名前の一覧。上書きせずに合わせる。 */
+const NAME_LISTS = ["never-rename-globals", "never-rename-fields"] as const;
+
+const namesOf = (
+  configuration: Record<string, unknown>,
+  list: (typeof NAME_LISTS)[number],
+) => (configuration[list] ?? []) as readonly string[];
 
 /** ひな形に、コマンドで指定されたオプションと、保護する名前を書き足す。 */
 export function createConfiguration(
@@ -43,16 +48,16 @@ export function createConfiguration(
     given[Array.isArray(value) ? `${name}s` : name] = value;
   });
   const template: Record<string, unknown> = setupProfiles[profile];
+  const lists = NAME_LISTS.map((list) => {
+    const names = [...namesOf(template, list), ...namesOf(given, list)];
+    // 消す候補を探しやすいよう、ひな形に無い名前を後ろにまとめる。
+    if (list === "never-rename-globals")
+      names.push(...[...assignedGlobals].sort());
+    return [list, [...new Set(names)]] as const;
+  });
   return {
     ...template,
     ...given,
-    "never-rename-globals": [
-      ...new Set([
-        ...namesOf(template),
-        ...namesOf(given),
-        // 消す候補を探しやすいよう、ひな形に無い名前を後ろにまとめる。
-        ...[...assignedGlobals].sort(),
-      ]),
-    ],
+    ...Object.fromEntries(lists.filter(([, names]) => names.length > 0)),
   };
 }

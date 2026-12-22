@@ -107,6 +107,7 @@ storm-lua-minify --init-stormworks script.lua
 
 このままでは、globalの名前は1つも変わりません。**2の中から、短くしてよい名前だけを消してください。**
 
+- `--init-stormworks`では、`never-rename-fields`に、Stormworks APIが使う主なfield名（`id`、`name`など）も入ります。`assume-closed-field-names`を有効にしたときだけ働きます。APIへ渡さないと分かっている名前は消せます。
 - 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
 - ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
 - 同じ名前のファイルが既にあるときは、上書きせずにエラーになります。
@@ -139,19 +140,27 @@ storm-lua-minify --init-stormworks script.lua
 - 外部の値を経由して読み書きされていない（下記）
 - 文字列としても現れない（`"name"`、`t["name"]`を含む）。実行時に文字列でfieldを引く表のキーを守るためです
 - 計算したキーで引く表（`handlers[name]`）の、識別子形式のキーではない。`local`変数かfieldに入れた表のconstructorとその後のfield代入を対象にします
-- `__`で始まる名前、Lua標準ライブラリとStormworks APIの主なmember名（ツールが内蔵する一覧。完全ではなく、主な保護は下記の外部の値の追跡です）、`never-rename-fields`に指定した名前ではない
+- `__`で始まる名前、Lua標準ライブラリの表から読む名前、文字列のメソッド名、`never-rename-fields`に指定した名前ではない
 - `--@storm export`／`--@storm keep-name`を付けた文に現れない
 - 短縮すると文字数が減る
 
-「外部の値」は、`server`、`property`、`matrix`、`g_savedata`などを起点に、代入・引数・戻り値・`for`の変数・`table.insert`を通って届く値です。その値に対して読み書きしたfield名と、外部の関数へ渡したtable constructorのキーは短縮されません。追跡はテーブル本体を受け渡す場合に限ります（`dial.value`のように値を一つ取り出した結果は、field名を介した追跡に使いません）。関数の戻り値は、引数をそのまま返す場合と、外部の値を直接返す場合に追います。引数として渡す先は、呼び出し先を特定できる場合に追います。特定できない呼び出し（`obj:new(data)`のように受け手の型が分からない呼び出し）は、同じ名前の関数がプログラム内に1つだけのときに限って追い、2つ以上あれば追いません。
+「外部の値」は、次のglobalを起点に、代入・引数・戻り値・`for`の変数・`table.insert`を通って届く値です。
+
+- プログラムが代入していないglobal（`server`、`property`など）。Lua標準のものは除きます
+- `never-rename-globals`か`--@storm export`、`--@storm keep-name`で保護したglobalのうち、関数以外を代入しているもの
+
+**セーブデータ（`g_savedata`）のように、プログラムが代入し、外部も読み書きするglobalは、必ず2つ目の方法で指定してください。** 指定しないと、中のfield名も短縮し、保存済みのデータを読めなくなります。`--init-stormworks`で作る設定ファイルでは、指定済みです。
+
+その値に対して読み書きしたfield名と、外部の関数へ渡したtable constructorのキーは短縮されません。追跡はテーブル本体を受け渡す場合に限ります（`dial.value`のように値を一つ取り出した結果は、field名を介した追跡に使いません）。関数の戻り値は、引数をそのまま返す場合と、外部の値を直接返す場合に追います。引数として渡す先は、呼び出し先を特定できる場合に追います。特定できない呼び出し（`obj:new(data)`のように受け手の型が分からない呼び出し）は、同じ名前の関数がプログラム内に1つだけのときに限って追い、2つ以上あれば追いません。
 
 ```console
-storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.lua
+storm-lua-minify --assume-closed-field-names --never-rename-global g_savedata --never-rename-field ui_id script.lua
 ```
 
 ```json
 {
   "assume-closed-field-names": true,
+  "never-rename-globals": ["g_savedata"],
   "never-rename-fields": ["ui_id"]
 }
 ```
