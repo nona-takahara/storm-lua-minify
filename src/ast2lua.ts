@@ -251,9 +251,7 @@ function edgeToken(
 ): string {
   if (typeof printed === "string") return printed;
   const children: readonly Printed[] =
-    printed instanceof SourceNode
-      ? (printed.children)
-      : printed;
+    printed instanceof SourceNode ? printed.children : printed;
   for (let offset = 0; offset < children.length; offset++) {
     const child =
       children[edge === "first" ? offset : children.length - 1 - offset];
