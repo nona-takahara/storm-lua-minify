@@ -137,6 +137,9 @@ interface EvaluatedCostVariant {
 }
 
 // Keys describe all producers that can still affect a stage, not AST similarity.
+/** `collectGlobalsUsedAsValue`の結果を、モジュールが変わるまで使い回すためのキー。 */
+const GLOBALS_USED_AS_VALUE = {};
+
 class CostEvaluationCache extends Map<string, EvaluatedCostVariant> {
   linked?: Minifier;
   readonly optimized = new Map<string, Minifier>();
@@ -464,7 +467,7 @@ export class Minifier {
     const result = {
       minifier,
       output,
-      byteLength: new TextEncoder().encode(output.toString()).length,
+      byteLength: Buffer.byteLength(output.toString()),
       variants,
     };
     evaluated.set(key, result);
@@ -535,6 +538,12 @@ export class Minifier {
         optimized = this.newCostSnapshotOwner(variants);
         optimized.forkCostSnapshot(cache.linked);
         optimized.optimizeLinkedModules();
+        // このあとは複製の元になるだけなので、解析の結果を手放す。
+        optimized.modulePasses.clear();
+        optimized.wholeProgramObjectsCache = undefined;
+        optimized.wholeProgramObjectsValue = undefined;
+        optimized.wholeProgramFieldsValue = undefined;
+        optimized.wholeProgramExportsValue = undefined;
         cache.optimized.set(prefixKey, optimized);
       }
       transformed = this.newCostSnapshotOwner(variants);
@@ -1946,11 +1955,13 @@ export class Minifier {
     const isStableGlobal = (name: string) => !canChange && !written.has(name);
     const usedAsValue = new Set<string>();
     if (this.mode.runtimeProfile === "stormworks")
-      this.moduleAST.forEach((ast, moduleName) => {
-        const { resolved } = this.linkedModule(moduleName);
-        collectGlobalsUsedAsValue(ast, resolved).forEach((name) =>
-          usedAsValue.add(name),
-        );
+      this.moduleAST.forEach((_, moduleName) => {
+        this.passesFor(moduleName)
+          .analysis(GLOBALS_USED_AS_VALUE, (ast, resolved, generation) => ({
+            generation,
+            names: collectGlobalsUsedAsValue(ast, resolved),
+          }))
+          .names.forEach((name) => usedAsValue.add(name));
       });
     return {
       isStableGlobal,

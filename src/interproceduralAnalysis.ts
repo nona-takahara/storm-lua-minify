@@ -180,6 +180,36 @@ export function analyzeInterprocedural(
       allocationTemplate.set(expression, `table:${String(nextAllocation++)}`);
   });
 
+  // 関数を調べた結果は、呼び出し先の要約だけで決まる。読んだ要約が前回と同じなら、
+  // 本体をもう一度調べずに前回の結果を使う。
+  const evaluations = new Map<
+    Callable,
+    {
+      readonly read: ReadonlyMap<Callable, MutableSummary | undefined>;
+      readonly evaluation: Evaluation;
+    }
+  >();
+  let summariesRead = new Map<Callable, MutableSummary | undefined>();
+  const readSummary = (target: Callable): MutableSummary | undefined => {
+    const summary = mutable.get(target);
+    summariesRead.set(target, summary);
+    return summary;
+  };
+  const evaluationOf = (callable: Callable): Evaluation => {
+    const cached = evaluations.get(callable);
+    if (
+      cached &&
+      [...cached.read].every(
+        ([target, summary]) => mutable.get(target) === summary,
+      )
+    )
+      return cached.evaluation;
+    summariesRead = new Map();
+    const evaluation = evaluateFunction(callable);
+    evaluations.set(callable, { read: summariesRead, evaluation });
+    return evaluation;
+  };
+
   let changed = true;
   let iterations = 0;
   const iterationLimit = Math.max(1, callGraph.functions.length * 64);
@@ -190,7 +220,7 @@ export function analyzeInterprocedural(
       );
     changed = false;
     callGraph.functions.forEach((callable) => {
-      const evaluated = evaluateFunction(callable);
+      const evaluated = evaluationOf(callable);
       const previous = mutable.get(callable);
       if (!previous) throw new Error("Function summary is missing");
       const next: MutableSummary = {
@@ -628,7 +658,7 @@ export function analyzeInterprocedural(
         }
         if (!call) return unknownOptimizerValue("call-unindexed");
         const tuples = [...call.targets].flatMap((target) => {
-          const targetSummary = mutable.get(target);
+          const targetSummary = readSummary(target);
           if (!targetSummary) throw new Error("Function summary is missing");
           targetSummary.effects.forEach((effect) => {
             parameterIndexes(actuals[effect.parameterIndex]).forEach(
@@ -838,13 +868,13 @@ export function analyzeInterprocedural(
         reasons: ["call-evaluation-missing"],
       });
     const tuples = [...call.targets].flatMap((target) => {
-      const returns = mutable.get(target)?.returns;
+      const returns = readSummary(target)?.returns;
       return returns
         ? [
             instantiateTuple(
               rejectEscapedAllocations(
                 returns,
-                mutable.get(target)?.escapedAllocations ?? [],
+                readSummary(target)?.escapedAllocations ?? [],
               ),
               actuals,
               call,
