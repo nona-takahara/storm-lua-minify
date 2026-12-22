@@ -251,13 +251,6 @@ const SINGLE_RESULT_FUNCTIONS: ReadonlySet<string> = new Set([
     (name) => `string.${name}`,
   ),
   "table.concat",
-  "input.getNumber",
-  "input.getBool",
-  "property.getNumber",
-  "property.getBool",
-  "property.getText",
-  "screen.getWidth",
-  "screen.getHeight",
 ]);
 
 /** `require`は、値を直接localへ入れる形のときにいちばん短く展開できる。 */
