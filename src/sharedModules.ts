@@ -4,9 +4,10 @@
 // 展開したときと同じく、読み込むたびに本体を実行する。結果を使い回すと、モジュールの
 // 状態が共有されて動作が変わってしまう。
 import Parser from "luaparse";
-import { walkBlockDeep, walkStatement } from "./astWalk";
-import { ModuleSplice } from "./generatedAst";
+import { walkBlockDeep } from "./astWalk";
+import { moduleSpliceStatement } from "./generatedAst";
 import { matchModuleCall } from "./linker";
+import { usesChunkVararg } from "./moduleBody";
 import { LinkedModule } from "./programWalk";
 import { resolveScopes, Symbol } from "./resolver";
 
@@ -18,28 +19,6 @@ export interface SharedModules {
   symbolOf(identifier: Parser.Identifier): Symbol | undefined;
   readonly symbols: readonly Symbol[];
   readonly moduleNames: readonly string[];
-}
-
-/** 本体を関数で包んでも意味が変わらないか。ファイル全体への`...`は、関数では使えない。 */
-function canWrapInFunction(body: readonly Parser.Statement[]): boolean {
-  let possible = true;
-  const visit = (statements: readonly Parser.Statement[]): void => {
-    statements.forEach((statement) => {
-      if (statement.type === "FunctionDeclaration") return;
-      walkStatement(statement, {
-        onExpression: ({ type }) => {
-          if (type === "VarargLiteral") possible = false;
-        },
-        onBlock: (nested) => {
-          if (!functionBodies.has(nested)) visit(nested);
-        },
-        onFunction: (fn) => functionBodies.add(fn.body),
-      });
-    });
-  };
-  const functionBodies = new Set<readonly Parser.Statement[]>();
-  visit(body);
-  return possible;
 }
 
 /**
@@ -66,7 +45,7 @@ export function planSharedModules(
   const moduleNames = [...modules]
     .filter(([name, { ast }]) => {
       const count = requires.get(name) ?? 0;
-      if (count < 2 || !canWrapInFunction(ast.body)) return false;
+      if (count < 2 || usesChunkVararg(ast.body)) return false;
       const removed = (count - 1) * printedSizeOf(name);
       const added = "local function f()end ".length + count * "f()".length;
       return removed > added;
@@ -85,13 +64,12 @@ export function planSharedModules(
   );
   const declarations = [...functions].map(
     ([moduleName, identifier]): Parser.FunctionDeclaration => {
-      const body: ModuleSplice = { type: "ModuleSplice", moduleName };
       return {
         type: "FunctionDeclaration",
         identifier,
         isLocal: true,
         parameters: [],
-        body: [body as unknown as Parser.Statement],
+        body: [moduleSpliceStatement(moduleName)],
       };
     },
   );

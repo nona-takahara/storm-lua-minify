@@ -20,12 +20,7 @@ import {
   Symbol as LocalSymbol,
 } from "./resolver";
 import { assignNames, NameAssignment } from "./renamer";
-import {
-  findSameVariables,
-  LinkedModule,
-  LinkedProgram,
-  REQUIRE_PARAMETERS,
-} from "./programWalk";
+import { findSameVariables, LinkedModule, LinkedProgram } from "./programWalk";
 import {
   collectGlobalsUsedAsValue,
   collectProgramWrittenGlobals,
@@ -50,7 +45,8 @@ import { SourceMetadata } from "./sourceMetadata";
 import { markTruncatedExpressions } from "./truncatedCall";
 import { removeUnusedLocals } from "./removeUnused";
 import { foldConstants } from "./constantFold";
-import { buildRequireWrapperAst, GeneratedStatement } from "./generatedAst";
+import { GeneratedStatement } from "./generatedAst";
+import { buildRequireWrapper, RequireWrapper } from "./requireWrapper";
 import {
   applyStatementSchedule,
   planStatementSchedule,
@@ -217,6 +213,7 @@ export class Minifier {
   private aliasPlan?: AliasPlan;
   /** 本体を先頭の関数に置くモジュール。 */
   private sharedModules?: SharedModules;
+  private requireWrapper?: RequireWrapper;
   /** 何度も呼ぶ関数を、呼び出す場所へ書いてよい段階に入ったか。 */
   private inlinesRepeatedCalls = false;
   private sameVariablesForOutput:
@@ -1485,9 +1482,8 @@ export class Minifier {
       prelude: aliases?.prelude,
       aliasOf: aliases && ((expression) => aliases.aliasOf(expression)),
       entryModule: this.entryModule,
-      wrappedModules: this.mode.requireWrapper
-        ? this.wrappedModuleNames()
-        : undefined,
+      expandsRequire: !this.mode.requireWrapper,
+      requireWrapper: this.requireWrapper,
       moduleOf: (moduleName) => this.linkedModule(moduleName),
       sameVariables: this.sameVariables(),
       sharedModules: this.sharedModules,
@@ -1540,7 +1536,7 @@ export class Minifier {
 
   /** 現在のASTに対して、全モジュールのlocalと内部グローバルの名前を決める。 */
   private assignProgramNames(aliases?: AliasPlan): NameAssignment {
-    const keepNames = new Set<LocalSymbol>(REQUIRE_PARAMETERS);
+    const keepNames = new Set<LocalSymbol>();
     this.moduleResolve.forEach((resolved, moduleName) => {
       const metadata = this.getSourceMetadata(moduleName);
       resolved.symbols.forEach((symbol) => {
@@ -1552,6 +1548,7 @@ export class Minifier {
       generatedLocals: new Set([
         ...aliasSymbols(aliases),
         ...(this.sharedModules?.symbols ?? []),
+        ...(this.requireWrapper?.resolved.symbols ?? []),
       ]),
       renameLocals: this.mode.localRenaming,
       allowLocalNameReuse:
@@ -1628,6 +1625,16 @@ export class Minifier {
   /** ASTを変える処理がすべて終わった後に、別名と名前を決める。 */
   private chooseNames(): void {
     this.sharedModules = undefined;
+    this.requireWrapper = this.mode.requireWrapper
+      ? buildRequireWrapper(
+          new Map(
+            this.wrappedModuleNames().map((name) => [
+              name,
+              this.linkedModule(name).ast.body,
+            ]),
+          ),
+        )
+      : undefined;
     this.chooseAliasesAndNames();
     if (!this.gateOpen("moduleSharing")) return;
     // 本体の長さは名前で変わるので、いちど名前を決めてから測る。
@@ -2129,9 +2136,7 @@ export class Minifier {
     }
     const statements: GeneratedStatement[] = [
       ...(this.aliasPlan?.prelude.ast.body ?? []),
-      ...(this.mode.requireWrapper
-        ? [buildRequireWrapperAst(this.wrappedModuleNames())]
-        : []),
+      ...(this.requireWrapper?.ast.body ?? []),
       ...(this.sharedModules?.declarations ?? []),
       { type: "ModuleSplice", moduleName: this.entryModule },
     ];
