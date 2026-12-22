@@ -2,6 +2,7 @@
 // 識別子の参照を対応する宣言シンボルに解決する。グローバル参照も識別する。
 // このパスは解析のみを行い、ASTやその出力を一切変更しない。
 import Parser from "luaparse";
+import { walkBlockDeep } from "./astWalk";
 
 export type SymbolKind = "local" | "param" | "for" | "label";
 
@@ -439,4 +440,26 @@ export function resolveScopes(
     isGlobalReference: (identifier) => globalReferenceNodes.has(identifier),
     scopeOfFunction: (fn) => functionScopes.get(fn),
   };
+}
+
+/** 宣言の後で、もう一度代入されるlocalと引数。 */
+export function collectWrittenSymbols(
+  body: readonly Parser.Statement[],
+  resolved: ResolveResult,
+): Set<Symbol> {
+  const written = new Set<Symbol>();
+  const add = (target: Parser.Expression | null) => {
+    if (target?.type !== "Identifier") return;
+    const symbol = resolved.symbolOf(target);
+    if (symbol) written.add(symbol);
+  };
+  walkBlockDeep(body, {
+    onStatement: (statement) => {
+      if (statement.type === "AssignmentStatement")
+        statement.variables.forEach(add);
+      if (statement.type === "FunctionDeclaration" && !statement.isLocal)
+        add(statement.identifier);
+    },
+  });
+  return written;
 }

@@ -105,6 +105,14 @@ local、label、内部用のglobalの新しい名前は、ほかの変換がす�
 
 別名を増やすと1文字の名前が足りなくなり、ほかの変数が長くなることがあります。そこで、別名の選び方を4通り試し、それぞれ全変数の名前まで決めてから、合計がいちばん短いものを選びます。
 
+### 一度だけ使うlocalと、書かなくてよい構文
+
+使われないコードを消した後に、`src/simplifyBlocks.ts`と`src/inlineLocals.ts`が、文と変数の数を減らします。結果でほかの最適化が進むことがあるので、変わらなくなるまで繰り返します。
+
+localを使う場所へ移すと、式を評価する順序が変わります。移す式と、その前に評価される式を、「何も起こさない」「変わりうる変数を読む」「呼び出しなどの効果を持つ」に分け、互いに影響しない組だけを移します。
+
+`local f=require("m")`で、展開したモジュールが`return M`で終わるときは、`f`と`M`を同じ変数とみなし、`local f=M`を出力しません。この対応は`LinkedProgram.sameVariables`が持ちます。
+
 ### オプションを切り離す判断基準
 
 個別スイッチは、実装上の関数の数ではなく、利用者が別々に許可・拒否したい意味変化を境界にします。同じ解析や変換パスを共有していても、次のいずれかが異なるなら別スイッチにします。
@@ -125,6 +133,8 @@ local、label、内部用のglobalの新しい名前は、ほかの変換がす�
 | `local-declaration-hoisting`                                        | 離れた宣言を移動するため、localの生存期間と文の実行順を変え得る                                                                                                                       |
 | `table-read-merging`                                                | table readをwriteの前後で移動し得る。値の観測可能性は`allow-observable-table-read-changes`で別に許可する                                                                              |
 | `field-sensitive-table-effects`                                     | 変換の有無ではなく、table全体かstatic field単位かというwrite影響範囲の精度を選ぶ                                                                                                      |
+| `local-inlining`                                                    | localを消して、式を評価する位置を次の文の中へ動かす。debugからの観測が変わるので、`local-name-reuse`と同じ条件を持つ                                                                  |
+| `block-simplification`                                              | 実行されない文と、囲む必要のないblockを消す。localのあるblockを外すと見える範囲が広がるため、名前を付け直せるときに限る                                                               |
 | `constant-expression-evaluation`                                    | リテラルだけの演算を先に計算する。計算結果が元の式より長くなる式（`1/3`など）、metamethodや暗黙の文字列数値変換を伴う式は対象にせず、実行順を変えても新しい効果が生じない範囲に閉じる |
 | `local-constant-propagation`                                        | 定数式の計算とは別に、local宣言を参照先へ伝搬する。宣言の削除やdebugからの観測が異なる                                                                                                |
 | `interprocedural-constant-propagation`                              | 関数要約を介してモジュール内外へ定数を伝えるため、局所伝搬と分ける                                                                                                                    |

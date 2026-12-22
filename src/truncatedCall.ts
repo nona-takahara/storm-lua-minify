@@ -20,6 +20,11 @@ export function isMultiValue(expression: Parser.Expression): boolean {
   );
 }
 
+/** 1つの値だけを受け取る場所から、ほかの場所へ式を移すときに付ける。 */
+export function markTruncated(expression: Parser.Expression): void {
+  (expression as Truncatable).truncated = true;
+}
+
 export function isTruncated(expression: Parser.Expression): boolean {
   return (
     isMultiValue(expression) && (expression as Truncatable).truncated === true

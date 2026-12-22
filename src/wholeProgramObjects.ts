@@ -46,11 +46,11 @@ export interface ResolvedMethodCall {
 }
 
 export interface ResolvedConstructorCall {
+  readonly returnedSymbol: Symbol | undefined;
   readonly moduleName: string;
   readonly call: CallSite;
   readonly target: Callable;
   readonly object: ProgramObjectIdentity;
-  readonly returnedSymbol: Symbol;
   readonly arguments: readonly Parser.Expression[];
 }
 
@@ -84,8 +84,9 @@ interface MutableObject {
 }
 
 interface ConstructorTemplate {
+  /** 戻り値を持つlocal。呼び出しの結果をそのまま返すなら`undefined`。 */
+  readonly returnedSymbol: Symbol | undefined;
   readonly callable: Callable;
-  readonly returnedSymbol: Symbol;
   readonly prototype: Parser.Expression;
   readonly base: Parser.Expression;
   readonly module: WholeProgramModule;
@@ -919,32 +920,32 @@ function recognizeConstructor(
   targetsOf: (call: Parser.CallExpression) => ReadonlySet<Callable>,
 ): ConstructorTemplate | undefined {
   const returned = callable.declaration.body.at(-1);
-  if (
-    returned?.type !== "ReturnStatement" ||
-    returned.arguments.length !== 1 ||
-    returned.arguments[0].type !== "Identifier"
-  )
+  if (returned?.type !== "ReturnStatement" || returned.arguments.length !== 1)
     return undefined;
-  const returnedSymbol = module.resolved.symbolOf(returned.arguments[0]);
-  if (!returnedSymbol) return undefined;
+  const [result] = returned.arguments;
   let template: ConstructorTemplate | undefined;
+  const returnedSymbol =
+    result.type === "Identifier" ? module.resolved.symbolOf(result) : undefined;
+  const recognize = (value: Parser.Expression) => {
+    if (value.type !== "CallExpression") return;
+    if (![...targetsOf(value)].some((target) => factories.has(target))) return;
+    if (value.arguments.length < 2) return;
+    template = {
+      callable,
+      returnedSymbol,
+      base: value.arguments[0],
+      prototype: value.arguments[1],
+      module,
+    };
+  };
+  recognize(result);
+  if (!returnedSymbol) return template;
   callable.declaration.body.forEach((statement) => {
     if (statement.type !== "LocalStatement") return;
     statement.variables.forEach((variable, index) => {
       if (module.resolved.symbolOf(variable) !== returnedSymbol) return;
       const value = statement.init.at(index);
-      if (!value) return;
-      if (value.type !== "CallExpression") return;
-      if (![...targetsOf(value)].some((target) => factories.has(target)))
-        return;
-      if (value.arguments.length < 2) return;
-      template = {
-        callable,
-        returnedSymbol,
-        base: value.arguments[0],
-        prototype: value.arguments[1],
-        module,
-      };
+      if (value) recognize(value);
     });
   });
   return template;

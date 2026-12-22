@@ -6,6 +6,8 @@
 //
 // 代入されていても、エンジンが名前で探して呼び出す関数（`onTick`など）や、
 // 外から値が入る名前（`g_savedata`など）は変えない。
+import Parser from "luaparse";
+import { walkBlockDeep } from "./astWalk";
 import { ResolveResult } from "./resolver";
 import { RuntimeProfile } from "./runtimeEnvironment";
 import { RESERVED_MODULE_FUNCTION_NAMES } from "./linker";
@@ -26,6 +28,43 @@ export function collectProgramWrittenGlobals(
     });
   });
   return written;
+}
+
+/**
+ * `math.floor`のように中の値を読む以外の形で使われるグローバル。別の変数へ渡したり、
+ * 中身へ代入したりしているので、中の値が変わるかもしれない。
+ */
+export function collectGlobalsUsedAsValue(
+  chunk: Parser.Chunk,
+  resolved: ResolveResult,
+): Set<string> {
+  const names = new Set<string>();
+  const targets = new Set<Parser.Expression>();
+  const memberBases = new Set<Parser.Expression>();
+  walkBlockDeep(chunk.body, {
+    onStatement: (statement) => {
+      if (statement.type === "AssignmentStatement")
+        statement.variables.forEach((variable) => targets.add(variable));
+      if (statement.type === "FunctionDeclaration" && statement.identifier)
+        targets.add(statement.identifier);
+    },
+    onExpression: (expression) => {
+      if (
+        expression.type === "MemberExpression" &&
+        expression.indexer === "." &&
+        !targets.has(expression)
+      )
+        memberBases.add(expression.base);
+    },
+    onIdentifierReference: (identifier) => {
+      if (
+        resolved.isGlobalReference(identifier) &&
+        !memberBases.has(identifier)
+      )
+        names.add(identifier.name);
+    },
+  });
+  return names;
 }
 
 /**

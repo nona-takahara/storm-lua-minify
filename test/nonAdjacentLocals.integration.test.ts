@@ -9,7 +9,13 @@ function minify(source: string, mode: Partial<MinifierMode>): string {
   return minifyTemporaryLuaSource(
     source,
     // 後ろに付け足す観測用のコードから`value`を読むので、名前を残す。
-    { requireWrapper: false, globalRenaming: false, ...mode },
+    // 一度だけ使うlocalも残して、調べたいpassだけの効果を見る。
+    {
+      requireWrapper: false,
+      globalRenaming: false,
+      localInlining: false,
+      ...mode,
+    },
     { prefix: "storm-effect-locals-test-" },
   ).code;
 }
@@ -149,6 +155,22 @@ describe("effect-aware non-adjacent locals pipeline", () => {
       });
     },
   );
+
+  test("does not hoist a local whose initializer reads an outer local of the same name", () => {
+    const source =
+      "local x=make() do local a=make() tick() local x=x+1 use(a,x) end use(x)";
+    const code = minify(source, {
+      runtimeProfile: "stormworks",
+      blockSimplification: false,
+    });
+    const prelude =
+      "function make()return 1 end function tick()end function use(...)print(...)end ";
+    expect(executeLua(prelude + code)).toEqual({
+      status: 0,
+      stdout: "1\t2\n1\n",
+      stderr: "",
+    });
+  });
 
   test("does not grow after Rename crosses the one-character name range", () => {
     const names = Array.from(

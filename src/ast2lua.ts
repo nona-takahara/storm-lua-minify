@@ -507,6 +507,8 @@ export class MinifyFile {
 
     const result = this.sourceNodeHelper(statement, []);
     addWithSeparator(result, spliced.statements);
+    if (isLocal && this.minifier.isSameVariable(target as Parser.Identifier))
+      return result;
     if (isLocal) {
       addWithSeparator(result, "local");
       addWithSeparator(result, targetNode);

@@ -15,6 +15,7 @@ const mode = {
   localDeclarationMerging: false,
   localDeclarationHoisting: false,
   tableReadMerging: false,
+  localInlining: false,
 };
 const cases = [
   [

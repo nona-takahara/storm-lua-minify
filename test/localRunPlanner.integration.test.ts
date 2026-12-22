@@ -7,7 +7,13 @@ import { expectLuaProgramsOutput } from "./lib/luaProjectAssertions";
 function minify(source: string, mode: Partial<MinifierMode>): string {
   return minifyTemporaryLuaSource(
     source,
-    { requireWrapper: false, requiredWhitespace: " ", ...mode },
+    // 一度だけ使うlocalも残して、調べたいpassだけの効果を見る。
+    {
+      requireWrapper: false,
+      requiredWhitespace: " ",
+      localInlining: false,
+      ...mode,
+    },
     { prefix: "storm-local-run-planner-test-" },
   ).code;
 }

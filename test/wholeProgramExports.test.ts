@@ -293,6 +293,7 @@ function exports.dead() return value end
 return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
+      { localInlining: false },
     );
     expect(result.code).toMatch(/local\s+value=\{2\}\s*return\s+value\[1\]/);
     expect(result.code).not.toContain("value=1");

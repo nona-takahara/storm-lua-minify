@@ -446,6 +446,16 @@ export class SourceMetadata {
     }
   }
 
+  /** ブロックを囲む文を外すとき、その文のコメントを中の最初の文の前へ加える。 */
+  prependComments(source: Parser.Statement, first: Parser.Statement): void {
+    const comments = [...this.beforeOf(source), ...this.trailingOf(source)];
+    if (comments.length === 0) return;
+    this.detachedBefore.set(first, [
+      ...comments,
+      ...(this.detachedBefore.get(first) ?? []),
+    ]);
+  }
+
   /** 文を取り除く。文に付いていた`--#`コメントは、出力に残すため次の文へ移す。 */
   removeStatement(
     statement: Parser.Statement,

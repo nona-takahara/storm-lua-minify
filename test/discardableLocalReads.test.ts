@@ -14,6 +14,7 @@ const mode = {
   localDeclarationMerging: false,
   localDeclarationHoisting: false,
   tableReadMerging: false,
+  localInlining: false,
   identifierOptimizations: false,
 };
 const source =
