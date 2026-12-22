@@ -201,7 +201,7 @@ return first(1,sideEffect())
       localDeclarationMerging: false,
     }).code;
 
-    expect(optimized).toMatch(/first\(\)\w=second\(\)/);
+    expect(optimized).toContain("first()globalValue=second()");
     expect(optimized).not.toContain("function");
   });
 

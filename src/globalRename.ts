@@ -4,12 +4,12 @@
 // 横断して判定する。「プログラムのどこかで代入されている」名前だけを内部用とみなす。
 // 一度も代入されていない名前は、エンジンや標準ライブラリから供給される値と考える。
 //
-// 代入されていても、エンジンが名前で探して呼び出す関数（`onTick`など）や、
-// 外から値が入る名前（`g_savedata`など）は変えない。
+// エンジンが名前で探して呼び出す関数（`onTick`など）や、外から値が入る名前は、代入の
+// 有無では見分けられない。ゲームの更新に追従せずに済むよう、そうした名前の一覧は
+// 内蔵せず、`neverRename`（設定・CLI・注釈での指定）だけで守る。
 import { ResolveResult } from "./resolver";
 import { RuntimeProfile } from "./runtimeEnvironment";
 import { RESERVED_MODULE_FUNCTION_NAMES } from "./linker";
-import { RUNTIME_GLOBALS } from "./runtimeGlobals";
 
 /**
  * Returns names whose shared global binding is written by any linked module.
@@ -54,9 +54,6 @@ export function dynamicGlobalAccess(
   return result;
 }
 
-/** Stormworksが名前で探して呼び出す関数。 */
-const STORMWORKS_CALLBACK = /^(?:on[A-Z]|httpReply$)/;
-
 /** 名前を変えてよいグローバルを集める。 */
 export function collectRenameableGlobals(
   moduleResolve: ReadonlyMap<string, ResolveResult>,
@@ -68,10 +65,7 @@ export function collectRenameableGlobals(
   return new Set(
     [...collectProgramWrittenGlobals(moduleResolve)].filter(
       (name) =>
-        !neverRename.has(name) &&
-        !RESERVED_MODULE_FUNCTION_NAMES.has(name) &&
-        !RUNTIME_GLOBALS.has(name) &&
-        !(runtimeProfile === "stormworks" && STORMWORKS_CALLBACK.test(name)),
+        !neverRename.has(name) && !RESERVED_MODULE_FUNCTION_NAMES.has(name),
     ),
   );
 }
