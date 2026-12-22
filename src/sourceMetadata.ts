@@ -189,44 +189,44 @@ export class SourceMetadata {
     this.headComments.forEach((comment) =>
       target.headComments.add(snapshot.clone(comment)),
     );
-    // Cloning an identifier's original owning statement can add removed nodes.
-    // Map iteration includes those nodes, preserving their annotations as well.
-    for (const [original, copied] of snapshot.copies) {
-      if (!("type" in original)) continue;
-      const statement = original as Parser.Statement;
-      const copy = copied as Parser.Statement;
-      const copyEntry = <T>(
-        source: WeakMap<Parser.Statement, T>,
-        destination: WeakMap<Parser.Statement, T>,
-      ) => {
-        const value = source.get(statement);
-        if (value !== undefined) destination.set(copy, snapshot.clone(value));
-      };
-      copyEntry(this.before, target.before);
-      copyEntry(this.detachedBefore, target.detachedBefore);
-      copyEntry(this.trailing, target.trailing);
-      copyEntry(this.annotations, target.annotations);
-      copyEntry(this.emmyLua, target.emmyLua);
-      const owner = this.statementOfIdentifier.get(
-        original as Parser.Identifier,
-      );
-      if (owner)
-        target.statementOfIdentifier.set(
-          copied as Parser.Identifier,
-          snapshot.clone(owner),
-        );
+    // Cloning an identifier's original owning statement can add removed nodes,
+    // whose identifiers have owners of their own.
+    for (let size = -1; size !== snapshot.copies.size;) {
+      size = snapshot.copies.size;
+      this.statementOfIdentifier.forEach((owner, identifier) => {
+        const copy = snapshot.copies.get(identifier);
+        if (copy)
+          target.statementOfIdentifier.set(
+            copy as Parser.Identifier,
+            snapshot.clone(owner),
+          );
+      });
     }
+    // Walk only this module's own entries: visiting every copied node here would
+    // cost the whole program once per module.
+    const copyEntries = <T>(
+      source: ReadonlyMap<Parser.Statement, T>,
+      destination: Map<Parser.Statement, T>,
+    ) => {
+      source.forEach((value, statement) => {
+        const copy = snapshot.copies.get(statement);
+        if (copy)
+          destination.set(copy as Parser.Statement, snapshot.clone(value));
+      });
+    };
+    copyEntries(this.before, target.before);
+    copyEntries(this.detachedBefore, target.detachedBefore);
+    copyEntries(this.trailing, target.trailing);
+    copyEntries(this.annotations, target.annotations);
+    copyEntries(this.emmyLua, target.emmyLua);
     return target;
   }
 
-  private readonly before = new WeakMap<Parser.Statement, Comment[]>();
-  private readonly detachedBefore = new WeakMap<Parser.Statement, Comment[]>();
-  private readonly trailing = new WeakMap<Parser.Statement, Comment[]>();
-  private readonly annotations = new WeakMap<
-    Parser.Statement,
-    StormAnnotations
-  >();
-  private readonly emmyLua = new WeakMap<
+  private readonly before = new Map<Parser.Statement, Comment[]>();
+  private readonly detachedBefore = new Map<Parser.Statement, Comment[]>();
+  private readonly trailing = new Map<Parser.Statement, Comment[]>();
+  private readonly annotations = new Map<Parser.Statement, StormAnnotations>();
+  private readonly emmyLua = new Map<
     Parser.Statement,
     readonly EmmyLuaDirective[]
   >();
@@ -236,7 +236,7 @@ export class SourceMetadata {
    * 通常の`--`と`--#`が混ざっていてもよく、空行が1つでも入れば塊は終わる。
    */
   private readonly headComments = new Set<Comment>();
-  private readonly statementOfIdentifier = new WeakMap<
+  private readonly statementOfIdentifier = new Map<
     Parser.Identifier,
     Parser.Statement
   >();
