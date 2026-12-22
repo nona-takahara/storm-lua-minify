@@ -120,7 +120,7 @@ local、label、内部用のglobalの新しい名前は、ほかの変換がす�
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `local-renaming`, `global-renaming`, `field-renaming`               | local、global、fieldでは名前を外部から観測する経路が異なる。名前はリンクされた全モジュールをまとめて決める                                                                            |
 | `local-name-reuse`                                                  | 名前を短くすることとは別に、異なる生存期間で同じ名前を再利用する。debug introspectionからの観測条件を持つ                                                                             |
-| `global-aliasing`, `member-aliasing`, `literal-aliasing` | 名前や値の変更ではなく、先頭のlocalへの読取りを追加する。globalは外から差し替わる可能性、memberは取り出し元のtableが無い環境、literalは値だけなので何も観測しない、と条件が異なる |
+| `global-aliasing`, `member-aliasing`, `literal-aliasing`            | 名前や値の変更ではなく、先頭のlocalへの読取りを追加する。globalは外から差し替わる可能性、memberは取り出し元のtableが無い環境、literalは値だけなので何も観測しない、と条件が異なる     |
 | `local-declaration-merging`                                         | 隣接宣言を一つの並列代入へ変える。初期化式の評価順と束縛前参照を保存できる候補に限る                                                                                                  |
 | `local-declaration-hoisting`                                        | 離れた宣言を移動するため、localの生存期間と文の実行順を変え得る                                                                                                                       |
 | `table-read-merging`                                                | table readをwriteの前後で移動し得る。値の観測可能性は`allow-observable-table-read-changes`で別に許可する                                                                              |
