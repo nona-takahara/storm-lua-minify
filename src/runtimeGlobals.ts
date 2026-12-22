@@ -1,19 +1,5 @@
-/** Globals whose values are produced or consumed by the host rather than by the program. */
-export const EXTERNAL_GLOBALS = new Set([
-  "_ENV",
-  "_G",
-  "debug",
-  "g_savedata",
-  // Stormworks addon API
-  "async",
-  "input",
-  "map",
-  "matrix",
-  "output",
-  "property",
-  "screen",
-  "server",
-]);
+/** Standard tables that reach every variable of the program, so their contents are never closed. */
+export const REFLECTIVE_GLOBALS = new Set(["_ENV", "_G", "debug"]);
 
 /** Lua standard globals. Their results are scalars or values the program already owns. */
 export const STANDARD_GLOBALS = new Set([

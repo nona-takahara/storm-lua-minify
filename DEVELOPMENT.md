@@ -138,7 +138,7 @@ ASTは書き換えず、`LinkedProgram.sharedModules`として`src/programWalk.t
 
 ### 設定ファイルのひな形
 
-`--init`と`--init-stormworks`が作る設定ファイルは、`src/profiles`のJSONをひな形にします。形は設定ファイルと同じです。ゲームが使う名前など、実行環境に固有の設定はコードに書かず、このJSONに置きます。ゲームの更新でコールバックが増えたときも、`stormworks.json`の`never-rename-globals`に加えます。
+`--init`と`--init-stormworks`が作る設定ファイルは、`src/profiles`のJSONをひな形にします。形は設定ファイルと同じです。ゲームが使う名前など、実行環境に固有の設定はコードに書かず、このJSONに置きます。ゲームの更新でコールバックが増えたときも、`stormworks.json`の`never-rename-globals`に加えます。APIが使うfield名は、`never-rename-fields`に加えます。
 
 ### オプションを切り離す判断基準
 

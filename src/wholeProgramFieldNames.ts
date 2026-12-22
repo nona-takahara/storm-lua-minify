@@ -2,7 +2,7 @@ import Parser from "luaparse";
 import { walkBlockDeep, walkExpression, walkStatement } from "./astWalk";
 import { Callable } from "./callGraph";
 import { generateCandidate, isAvailable } from "./renamer";
-import { EXTERNAL_GLOBALS, STANDARD_GLOBALS } from "./runtimeGlobals";
+import { REFLECTIVE_GLOBALS, STANDARD_GLOBALS } from "./runtimeGlobals";
 import { Symbol } from "./resolver";
 import { SourceMetadata } from "./sourceMetadata";
 import { WholeProgramObjectAnalysis } from "./wholeProgramObjects";
@@ -35,25 +35,13 @@ const LIBRARY_ROOTS = new Set([
   "utf8",
 ]);
 
-/**
- * String method names and the field names that the Stormworks API is known to return or accept. A program that defines one of these spellings
- * keeps it, because the program and the runtime then share the key.
- */
-const RUNTIME_FIELD_NAMES = new Set([
-  // string methods: `value:sub()` has a receiver the tool cannot name
-  ...(
+/** String methods. `value:sub()` has a receiver the tool cannot name. */
+const STRING_METHOD_NAMES = new Set(
+  (
     "byte char dump find format gmatch gsub len lower match rep reverse sub upper " +
     "pack packsize unpack"
   ).split(" "),
-  // Stormworks API results and arguments
-  ...(
-    "id name steam_id admin auth x y z pos voxel rotation components signs seats " +
-    "buttons dials tanks batteries hoppers guns rope_hooks sliders indicators value " +
-    "on_value tile_x tile_y fog rain wind snow fire charge fluid ammo capacity " +
-    "is_success success is_loaded is_local is_static is_dead hp is_incapacitated " +
-    "is_simulating vehicle_id object_id peer_id ui_id tooltip text display"
-  ).split(" "),
-]);
+);
 
 const RESERVED_METATABLE_PREFIX = "__";
 
@@ -76,6 +64,11 @@ interface NameEntry {
 export interface NameBasedFieldRenameOptions {
   /** Field names that are read or written by code outside the linked program. */
   readonly neverRenameFields?: ReadonlySet<string>;
+  /**
+   * Globals declared to be visible outside the program. A table stored in one of them is
+   * read or written by outside code, so its keys are external as well.
+   */
+  readonly externalGlobals?: ReadonlySet<string>;
 }
 
 function sourceRangeOf(node: object): readonly [number, number] | undefined {
@@ -163,6 +156,9 @@ export function planNameBasedFieldRenames(
   const stringLiterals = new Set<string>();
   const stringFormNodes = new WeakSet<Parser.StringLiteral>();
   const writtenGlobals = new Set<string>();
+  // An external global that only ever holds a function has no keys to share. Treating its
+  // calls as external would protect every table the program passes to its own function.
+  const externalTables = new Set<string>();
   const callablesByName = new Map<string, Callable[]>();
 
   objects.modules.forEach((module) => {
@@ -231,7 +227,14 @@ export function planNameBasedFieldRenames(
         )
           definitionNodes.add(statement.identifier);
         if (statement.type === "AssignmentStatement")
-          statement.variables.forEach((variable) => {
+          statement.variables.forEach((variable, index) => {
+            if (
+              variable.type === "Identifier" &&
+              module.resolved.isGlobalReference(variable) &&
+              options.externalGlobals?.has(variable.name) &&
+              statement.init.at(index)?.type !== "FunctionDeclaration"
+            )
+              externalTables.add(variable.name);
             if (variable.type === "MemberExpression")
               definitionNodes.add(variable);
             else if (variable.type === "IndexExpression")
@@ -421,7 +424,8 @@ export function planNameBasedFieldRenames(
             symbol,
           );
         return (
-          EXTERNAL_GLOBALS.has(expression.name) ||
+          REFLECTIVE_GLOBALS.has(expression.name) ||
+          externalTables.has(expression.name) ||
           taintedGlobals.has(expression.name) ||
           (!STANDARD_GLOBALS.has(expression.name) &&
             !writtenGlobals.has(expression.name))
@@ -842,7 +846,7 @@ export function planNameBasedFieldRenames(
   // Pass 3: explicit contracts and the remaining refusal reasons.
   const never = options.neverRenameFields ?? new Set<string>();
   entries.forEach((entry) => {
-    if (never.has(entry.name) || RUNTIME_FIELD_NAMES.has(entry.name))
+    if (never.has(entry.name) || STRING_METHOD_NAMES.has(entry.name))
       entry.reasons.add("external-contract");
     if (entry.name.startsWith(RESERVED_METATABLE_PREFIX))
       entry.reasons.add("reserved-key");

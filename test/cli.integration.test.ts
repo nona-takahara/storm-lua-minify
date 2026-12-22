@@ -259,7 +259,7 @@ describe("creating a configuration file", () => {
       ...["--init-stormworks", "--config", "custom.json", "-m", "--progress"],
       ...["--runtime-profile", "lua53", "--required-whitespace", "lf"],
       ...["--no-function-inlining", "--source-mapping-url-style", "strict"],
-      ...["--never-rename-global", "shared", "--never-rename-field", "id"],
+      ...["--never-rename-global", "shared", "--never-rename-field", "own"],
       "main.lua",
     ]);
     expect(result.status).toBe(0);
@@ -270,7 +270,9 @@ describe("creating a configuration file", () => {
       "require-wrapper": true,
       "function-inlining": false,
       "source-mapping-url-style": "strict",
-      "never-rename-fields": ["id"],
+      "never-rename-fields": [
+        ...new Set([...setupProfiles.stormworks["never-rename-fields"], "own"]),
+      ],
       "never-rename-globals": [
         ...setupProfiles.stormworks["never-rename-globals"],
         "shared",
