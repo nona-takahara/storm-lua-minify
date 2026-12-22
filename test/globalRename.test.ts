@@ -1,7 +1,6 @@
 import { describe, expect, test } from "vitest";
 import Parser from "luaparse";
 import { collectRenameableGlobals } from "../src/globalRename";
-import { RuntimeProfile } from "../src/runtimeEnvironment";
 import { resolveScopes } from "../src/resolver";
 import { executeLua } from "./lib/luaExecution";
 import {
@@ -11,7 +10,6 @@ import {
 
 function renameable(
   sources: readonly string[],
-  runtimeProfile: RuntimeProfile = "stormworks",
   neverRename: readonly string[] = [],
 ): string[] {
   return [
@@ -23,7 +21,6 @@ function renameable(
         ]),
       ),
       new Set(neverRename),
-      runtimeProfile,
     ),
   ];
 }
@@ -57,16 +54,12 @@ describe("global identifier renaming", () => {
     ]);
   });
 
-  test("names shared with the runtime do not qualify", () => {
-    expect(
-      renameable([
-        "function onTick()end function onDraw()end function httpReply()end",
-        "g_savedata={} print=print or 1 input=nil",
-        "function once()end",
-      ]),
-    ).toEqual(["once"]);
-    expect(renameable(["keep=1 drop=2"], "stormworks", ["keep"])).toEqual([
-      "drop",
+  test("only the names given by the user are protected", () => {
+    const source =
+      "function onTick()end function httpReply()end g_savedata={}local x=newApi";
+    expect(renameable([source])).toEqual(["onTick", "httpReply", "g_savedata"]);
+    expect(renameable([source], ["onTick", "g_savedata"])).toEqual([
+      "httpReply",
     ]);
   });
 
@@ -77,15 +70,19 @@ describe("global identifier renaming", () => {
     },
   );
 
-  test("is on by default only for Stormworks", () => {
-    const source = "counter=1 function onTick()counter=counter+1 end";
-    const minify = (options: object) =>
-      minifyTemporaryLuaSource(source, options).code;
-    expect(minify({ runtimeProfile: "stormworks" })).not.toContain("counter");
-    expect(minify({ runtimeProfile: "stormworks" })).toContain("onTick");
-    expect(minify({ runtimeProfile: "lua53" })).toContain("counter");
-    expect(
-      minify({ runtimeProfile: "stormworks", identifierOptimizations: false }),
-    ).toContain("counter");
-  });
+  test.each(["stormworks", "lua53"] as const)(
+    "is off by default: %s",
+    (runtimeProfile) => {
+      const source = "counter=1 function onTick()counter=counter+1 end";
+      const minify = (options: object) =>
+        minifyTemporaryLuaSource(source, { runtimeProfile, ...options }).code;
+      expect(minify({})).toContain("counter");
+      const renamed = minify({
+        globalRenaming: true,
+        neverRenameGlobals: new Set(["onTick"]),
+      });
+      expect(renamed).not.toContain("counter");
+      expect(renamed).toContain("onTick");
+    },
+  );
 });

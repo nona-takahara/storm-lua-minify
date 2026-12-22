@@ -48,11 +48,3 @@ export const STANDARD_GLOBALS = new Set([
   "utf8",
   "xpcall",
 ]);
-
-/** 実行環境が用意する名前。プログラムが代入していても、内部用とはみなさない。 */
-export const RUNTIME_GLOBALS: ReadonlySet<string> = new Set([
-  ...EXTERNAL_GLOBALS,
-  ...STANDARD_GLOBALS,
-  "io",
-  "package",
-]);

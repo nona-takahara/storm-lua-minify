@@ -74,7 +74,8 @@ storm-lua-minify --no-optimizations --local-renaming script.lua
   "runtime-profile": "stormworks",
   "function-optimizations": false,
   "function-inlining": true,
-  "never-rename-globals": ["sharedByAnotherScript"]
+  "global-renaming": true,
+  "never-rename-globals": ["onTick", "onDraw"]
 }
 ```
 
@@ -139,48 +140,48 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 
 ### 個別スイッチ
 
-| スイッチ                               | 既定                             | 説明                                                                        |
-| -------------------------------------- | -------------------------------- | --------------------------------------------------------------------------- |
-| `local-renaming`                       | ON                               | local名を短くします                                                         |
-| `local-name-reuse`                     | ON                               | 生存期間が重ならないlocalで同じ名前を再利用します                           |
-| `global-renaming`                      | `lua53`: OFF<br>`stormworks`: ON | 内部で使うglobal名を短くします（※1）                                        |
-| `field-renaming`                       | ON                               | 安全に変更できるfield名を短くします                                         |
-| `global-aliasing`                      | ON                               | プログラム内で代入されず、繰り返し参照するglobalへ短いlocal名を割り当てます |
-| `local-declaration-merging`            | ON                               | 連続するlocal宣言をまとめます                                               |
-| `local-declaration-hoisting`           | ON                               | local宣言を移動してまとめやすくします                                       |
-| `table-read-merging`                   | ON                               | tableを読み取るlocal宣言をまとめます                                        |
-| `field-sensitive-table-effects`        | ON                               | tableへの書き込みの影響をfield単位で判定します                              |
-| `constant-expression-evaluation`       | ON                               | 定数だけの式を、短くなるときだけ事前に計算します                            |
-| `local-constant-propagation`           | ON                               | 再代入されないlocalの定数を参照先へ伝えます                                 |
-| `interprocedural-constant-propagation` | ON                               | 関数の呼び出しを越えて定数を伝えます                                        |
-| `parameter-pruning`                    | ON                               | 使われない関数parameterを取り除きます                                       |
-| `function-inlining`                    | ON                               | 関数呼び出しを関数本体で置き換えます                                        |
-| `function-specialization`              | ON                               | 呼び出し方に合わせて関数を特殊化します                                      |
-| `field-value-propagation`              | ON                               | 安定したfieldの値を参照先へ伝えます                                         |
-| `unused-local-removal`                 | ON                               | 未使用のlocalを取り除きます                                                 |
-| `unused-function-removal`              | ON                               | 未使用のlocal関数を取り除きます                                             |
-| `unused-field-initializer-removal`     | ON                               | 読み取られないfieldの初期化を取り除きます                                   |
-| `unused-export-removal`                | ON                               | entryから到達できないmodule exportを取り除きます                            |
+| スイッチ                               | 既定    | 説明                                                                        |
+| -------------------------------------- | ------- | --------------------------------------------------------------------------- |
+| `local-renaming`                       | ON      | local名を短くします                                                         |
+| `local-name-reuse`                     | ON      | 生存期間が重ならないlocalで同じ名前を再利用します                           |
+| `global-renaming`                      | **OFF** | 内部で使うglobal名を短くします（※1）                                        |
+| `field-renaming`                       | ON      | 安全に変更できるfield名を短くします                                         |
+| `global-aliasing`                      | ON      | プログラム内で代入されず、繰り返し参照するglobalへ短いlocal名を割り当てます |
+| `local-declaration-merging`            | ON      | 連続するlocal宣言をまとめます                                               |
+| `local-declaration-hoisting`           | ON      | local宣言を移動してまとめやすくします                                       |
+| `table-read-merging`                   | ON      | tableを読み取るlocal宣言をまとめます                                        |
+| `field-sensitive-table-effects`        | ON      | tableへの書き込みの影響をfield単位で判定します                              |
+| `constant-expression-evaluation`       | ON      | 定数だけの式を、短くなるときだけ事前に計算します                            |
+| `local-constant-propagation`           | ON      | 再代入されないlocalの定数を参照先へ伝えます                                 |
+| `interprocedural-constant-propagation` | ON      | 関数の呼び出しを越えて定数を伝えます                                        |
+| `parameter-pruning`                    | ON      | 使われない関数parameterを取り除きます                                       |
+| `function-inlining`                    | ON      | 関数呼び出しを関数本体で置き換えます                                        |
+| `function-specialization`              | ON      | 呼び出し方に合わせて関数を特殊化します                                      |
+| `field-value-propagation`              | ON      | 安定したfieldの値を参照先へ伝えます                                         |
+| `unused-local-removal`                 | ON      | 未使用のlocalを取り除きます                                                 |
+| `unused-function-removal`              | ON      | 未使用のlocal関数を取り除きます                                             |
+| `unused-field-initializer-removal`     | ON      | 読み取られないfieldの初期化を取り除きます                                   |
+| `unused-export-removal`                | ON      | entryから到達できないmodule exportを取り除きます                            |
 
 安全性の条件を満たさない候補は、スイッチが有効でも実行されません。
 
 #### global名を短縮から保護する（※1）
 
-`global-renaming`は、プログラムのどこかで代入しているglobalの名前を短くします。Stormworksでは既定で有効です。
+`global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。代入せずに読むだけのglobalは短くしません。
 
-次の名前は短くしません。
+**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** このツールは、ゲームが使う名前の一覧を内蔵していません。次の名前は、必ず保護を指定してください。
 
-- `on`と大文字で始まる名前（`onTick`など）と`httpReply`。ゲームがこの名前で呼び出すためです。
-- `g_savedata`、`input`、`print`など、Stormworksや標準ライブラリが用意する名前。
+- ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）。
+- ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。
+- このツールで圧縮しない別のプログラムからも使う名前。
 
-代入せずに読むだけのglobalは、この一覧になくても短くしません。そのため、ゲームに新しいAPIが増えても、呼び出すだけなら指定は要りません。
-指定が必要になるのは、一覧にない名前を、プログラムの中でも代入している場合です。`on`と大文字で始まらない新しいコールバック関数がこれに当たります。
+コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
+
+```console
+storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua
+```
 
 `_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません。
-
-これ以外の名前を、このツールで圧縮しないプログラムからも使う場合は、保護が必要です。
-短縮から保護する必要がある名前を`never-rename-globals`へ列挙するか、前述の`--@storm export`によって保護してください。
-コマンドでは`--never-rename-global <保護名>`を繰り返し記述します。設定ファイルでは`never-rename-globals`に保護する名前の配列を与えます。
 
 ### 機能グループ
 

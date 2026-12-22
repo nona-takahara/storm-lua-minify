@@ -16,7 +16,6 @@ import {
   collectProgramWrittenGlobals,
   collectRenameableGlobals,
 } from "./globalRename";
-import { RUNTIME_GLOBALS } from "./runtimeGlobals";
 import { insertGlobalAliases } from "./transform";
 import { SourceMetadata } from "./sourceMetadata";
 import { markTruncatedExpressions } from "./truncatedCall";
@@ -1474,14 +1473,16 @@ export class Minifier {
         ? collectRenameableGlobals(
             this.moduleResolve,
             new Set([
+              // Keep property call spelling for the Stormworks source-layout constraint.
+              ...(this.mode.runtimeProfile === "stormworks"
+                ? ["property"]
+                : []),
               ...(this.mode.neverRenameGlobals ?? []),
               ...this.annotationProtectedGlobals(),
             ]),
-            this.mode.runtimeProfile,
           )
         : new Set(),
       reservedGlobalNames: new Set([
-        ...RUNTIME_GLOBALS,
         ...(this.mode.neverRenameGlobals ?? []),
         // `require`関数の引数。この中に置くモジュールからは、同じ名前の
         // グローバルが見えない。
