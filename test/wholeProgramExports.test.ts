@@ -1,5 +1,6 @@
 import { SourceMapConsumer } from "source-map";
 import { describe, expect, test } from "vitest";
+import type { MinifierMode } from "../src/minifier";
 import { minifyTemporaryLuaProject } from "./lib/minifierHarness";
 import { expectLuaProjectOutput } from "./lib/luaProjectAssertions";
 
@@ -17,7 +18,7 @@ const mode = {
 function minify(
   dependency: string,
   main: string,
-  overrides: Partial<typeof mode> = {},
+  overrides: Partial<MinifierMode> = {},
 ) {
   return minifyTemporaryLuaProject(
     { "dependency.lua": dependency, "main.lua": main },

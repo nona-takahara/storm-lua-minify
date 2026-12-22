@@ -31,7 +31,7 @@ describe("一度だけ使うlocalを、使う場所へ移す", () => {
 
   test.each([
     ["先に別の呼び出しがある", "local x=f()g(h(),x)"],
-    ["呼び出しが代入を変えうる", "local x=v g(h(),x)v=1", "v"],
+    ["呼び出しが代入を変えうる", "local x=v g(h(),x)v=1"],
     ["評価されないかもしれない", "local x=f()g(a and x)"],
     ["繰り返し評価される", "local x=f()while x do g()end"],
     ["関数の中で使う", "local x=f()function onTick()g(x)end"],
