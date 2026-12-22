@@ -145,6 +145,12 @@ export const optimizationOptionDefinitions = [
     defaultValue: true,
   },
   {
+    key: "moduleSharing",
+    name: "module-sharing",
+    parent: "functionOptimizations",
+    defaultValue: true,
+  },
+  {
     key: "objectOptimizations",
     name: "object-optimizations",
     parent: "optimizations",

@@ -34,6 +34,7 @@ import {
 } from "./globalRename";
 import { GlobalStability } from "./evaluationOrder";
 import { inlineExpressionFunctions } from "./inlineExpressionFunctions";
+import { planSharedModules, SharedModules } from "./sharedModules";
 import { inlineLocals } from "./inlineLocals";
 import { simplifyBlocks } from "./simplifyBlocks";
 import { memberAliasTables, RUNTIME_GLOBALS } from "./runtimeGlobals";
@@ -183,6 +184,7 @@ const OBSERVED_GATES: ReadonlySet<CostGateKey> = new Set<CostGateKey>([
   "constantPropagation",
   "constantEvaluation",
   "repeatedInline",
+  "moduleSharing",
 ]);
 
 function sourceRangeOf(node: object): [number, number] | undefined {
@@ -213,6 +215,8 @@ export class Minifier {
   private names?: NameAssignment;
   /** 先頭にまとめて宣言する別名。名前と一緒に決める。 */
   private aliasPlan?: AliasPlan;
+  /** 本体を先頭の関数に置くモジュール。 */
+  private sharedModules?: SharedModules;
   /** 何度も呼ぶ関数を、呼び出す場所へ書いてよい段階に入ったか。 */
   private inlinesRepeatedCalls = false;
   private sameVariablesForOutput:
@@ -1427,6 +1431,11 @@ export class Minifier {
     return this.names?.nameOf(identifier);
   }
 
+  /** モジュールの本体を持つ関数。呼び出す場所へ展開するなら`undefined`。 */
+  sharedFunctionOf(moduleName: string): Parser.Identifier | undefined {
+    return this.sharedModules?.functionOf(moduleName);
+  }
+
   /** 式の代わりに出力する別名。 */
   aliasNameOf(expression: Parser.Expression): string | undefined {
     const variable = this.aliasPlan?.aliasOf(expression);
@@ -1475,6 +1484,7 @@ export class Minifier {
         : undefined,
       moduleOf: (moduleName) => this.linkedModule(moduleName),
       sameVariables: this.sameVariables(),
+      sharedModules: this.sharedModules,
     };
   }
 
@@ -1533,7 +1543,10 @@ export class Minifier {
       });
     });
     return assignNames(this.linkedProgram(aliases), {
-      generatedLocals: new Set(aliasSymbols(aliases)),
+      generatedLocals: new Set([
+        ...aliasSymbols(aliases),
+        ...(this.sharedModules?.symbols ?? []),
+      ]),
       renameLocals: this.mode.localRenaming,
       allowLocalNameReuse:
         this.mode.localNameReuse && this.lifetimeChangesAllowed(),
@@ -1612,6 +1625,20 @@ export class Minifier {
 
   /** ASTを変える処理がすべて終わった後に、別名と名前を決める。 */
   private chooseNames(): void {
+    this.sharedModules = undefined;
+    this.chooseAliasesAndNames();
+    if (!this.gateOpen("moduleSharing")) return;
+    // 本体の長さは名前で変わるので、いちど名前を決めてから測る。
+    this.sharedModules = planSharedModules(
+      new Map(this.linkOrder.map((name) => [name, this.linkedModule(name)])),
+      (moduleName) => this.printModule(moduleName).toString().length,
+    );
+    if (!this.sharedModules) return;
+    this.effectiveGates.add("moduleSharing");
+    this.chooseAliasesAndNames();
+  }
+
+  private chooseAliasesAndNames(): void {
     const { plan, names } = chooseAliases(this.aliasPlanner(), (aliases) =>
       this.assignProgramNames(aliases),
     );
@@ -2104,6 +2131,7 @@ export class Minifier {
       ...(this.mode.requireWrapper
         ? [buildRequireWrapperAst(this.wrappedModuleNames())]
         : []),
+      ...(this.sharedModules?.declarations ?? []),
       { type: "ModuleSplice", moduleName: this.entryModule },
     ];
     return new MinifyFile(

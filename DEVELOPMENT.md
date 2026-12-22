@@ -119,6 +119,12 @@ localを使う場所へ移すと、式を評価する順序が変わります。
 
 何度も呼ぶ関数は、関数の特殊化が終わった後に、短くなると見積もれるものだけを書き換えます。見積もりは名前の短縮前に行うので、最終的に短くなったかどうかは`repeatedInline`のcost gateで確かめます。
 
+### 何か所でも読み込むモジュール
+
+`-m`を使わないとき、2か所以上で`require`するモジュールは、本体を先頭のlocal関数に一度だけ置けます（`src/sharedModules.ts`）。読み込む場所では、その関数を呼びます。結果は使い回さず、展開したときと同じく毎回実行します。ファイル全体への`...`を使うモジュールは、関数で包むと意味が変わるので対象にしません。
+
+ASTは書き換えず、`LinkedProgram.sharedModules`として`src/programWalk.ts`と`src/ast2lua.ts`が参照します。
+
 ### オプションを切り離す判断基準
 
 個別スイッチは、実装上の関数の数ではなく、利用者が別々に許可・拒否したい意味変化を境界にします。同じ解析や変換パスを共有していても、次のいずれかが異なるなら別スイッチにします。
@@ -145,6 +151,7 @@ localを使う場所へ移すと、式を評価する順序が変わります。
 | `local-constant-propagation`                                        | 定数式の計算とは別に、local宣言を参照先へ伝搬する。宣言の削除やdebugからの観測が異なる                                                                                                |
 | `interprocedural-constant-propagation`                              | 関数要約を介してモジュール内外へ定数を伝えるため、局所伝搬と分ける                                                                                                                    |
 | `parameter-pruning`, `function-inlining`, `function-specialization` | 引数評価を残してparameterだけ減らす、呼出しを本体へ置換する、複数呼出しを集約して専用化する、という実行構造の違いで分ける                                                             |
+| `module-sharing`                                                    | 同じモジュールの本体を複製する代わりに、関数の呼び出しにする。展開の形だけを変え、実行する回数と順序は変えない                                                                        |
 | `field-value-propagation`                                           | 全モジュールのconstructorとescapeを解析し、安定したfield readを値へ置換する                                                                                                           |
 | `unused-local-removal`, `unused-function-removal`                   | 同じ未使用解析を使っても、値宣言とfunction宣言では削除対象・観測経路が異なる                                                                                                          |
 | `unused-field-initializer-removal`, `unused-export-removal`         | 前者はconstructor field、後者はentryから到達不能なexportを全プログラム解析で削除する。initializerの効果は残す                                                                         |

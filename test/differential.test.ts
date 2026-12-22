@@ -33,6 +33,24 @@ describe("randomly generated programs", () => {
     },
   );
 
+  test(
+    "behave the same when a module is required more than once",
+    { timeout: 60_000 },
+    () => {
+      const pairs = Array.from({ length: 25 }, (_, seed) => {
+        const { files, combined } = randomLuaProject(seed, 12, true);
+        return {
+          label: `seed ${String(seed)}`,
+          source: combined,
+          output: minifyTemporaryLuaProject(files, {
+            runtimeProfile: "stormworks",
+          }).code,
+        };
+      });
+      expect(findDifferences(pairs)).toEqual([]);
+    },
+  );
+
   test.each([
     ["inline", { runtimeProfile: "stormworks" }],
     ["-m", { runtimeProfile: "stormworks", requireWrapper: true }],

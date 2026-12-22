@@ -1,6 +1,7 @@
 import Parser from "luaparse";
 import { Chunk } from "./ast2lua";
 import { matchModuleCall } from "./linker";
+import { SharedModules } from "./sharedModules";
 import { walkBlockDeep } from "./astWalk";
 import { buildRequireWrapperAst } from "./generatedAst";
 import {
@@ -21,6 +22,8 @@ export interface LinkedProgram {
   /** `require`関数の中に、1つずつ関数で包んで置くモジュール。展開する場合は`undefined`。 */
   readonly wrappedModules?: readonly string[];
   moduleOf(moduleName: string): LinkedModule;
+  /** 本体を先頭の関数に置き、読み込む場所では呼び出すだけのモジュール。 */
+  readonly sharedModules?: SharedModules;
   /**
    * `local f=require("m")`で、`m`が`return M`で終わるとき、`f`から`M`への対応。
    * 展開すると`local f=M`になるので、この文を出力せず、`f`の代わりに`M`を使う。
@@ -278,6 +281,7 @@ export function walkProgram(
         return undefined;
       const call = matchModuleCall(node.init[0]);
       return call?.kind === "require" &&
+        !program.sharedModules?.functionOf(call.moduleName) &&
         finalReturnOf(program.moduleOf(call.moduleName).ast.body)
         ? walkModule(call.moduleName, true)
         : undefined;
@@ -304,7 +308,9 @@ export function walkProgram(
         case "CallStatement": {
           const call = matchModuleCall(node.expression);
           const expansion =
-            call?.kind === "require" && expandsRequire
+            call?.kind === "require" &&
+            expandsRequire &&
+            !program.sharedModules?.functionOf(call.moduleName)
               ? bareRequireExpansion(program.moduleOf(call.moduleName).ast.body)
               : undefined;
           if (call && expansion?.kind === "statements") {
@@ -372,6 +378,12 @@ export function walkProgram(
         return;
       }
       if (call && expandsRequire) {
+        const shared = program.sharedModules?.functionOf(call.moduleName);
+        const symbol = shared && program.sharedModules?.symbolOf(shared);
+        if (symbol) {
+          visitor.reference(symbol, shared);
+          return;
+        }
         scoped(true, () => {
           walkModule(call.moduleName);
         });
@@ -440,6 +452,14 @@ export function walkProgram(
           });
         });
       });
+    program.sharedModules?.moduleNames.forEach((moduleName) => {
+      const identifier = program.sharedModules?.functionOf(moduleName);
+      const symbol = identifier && program.sharedModules?.symbolOf(identifier);
+      if (symbol) visitor.declare(symbol, identifier);
+      scoped(true, () => {
+        walkModule(moduleName);
+      });
+    });
     walkModule(program.entryModule);
   });
 }
