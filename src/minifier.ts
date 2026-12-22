@@ -26,7 +26,7 @@ import {
   collectRenameableGlobals,
   dynamicGlobalAccess,
 } from "./globalRename";
-import { memberAliasTables, RUNTIME_GLOBALS } from "./runtimeGlobals";
+import { STANDARD_GLOBALS } from "./runtimeGlobals";
 import {
   AliasKind,
   AliasPlan,
@@ -1549,12 +1549,7 @@ export class Minifier {
       modules: this.linkOrder.map((name) => this.linkedModule(name)),
       canAliasGlobal: (name) =>
         !excluded.has(name) &&
-        (access !== "loaded" || RUNTIME_GLOBALS.has(name)),
-      memberTables: memberAliasTables((name) =>
-        [...this.moduleResolve.values()].some(({ globals }) =>
-          globals.has(name),
-        ),
-      ),
+        (access !== "loaded" || STANDARD_GLOBALS.has(name)),
       isVerbatimCall: (expression, resolved) =>
         this.mode.runtimeProfile === "stormworks" &&
         isPropertyCall(expression, (identifier) =>
