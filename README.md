@@ -159,7 +159,7 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `local-constant-propagation`           | ON                               | 再代入されないlocalの定数を参照先へ伝えます                             |
 | `interprocedural-constant-propagation` | ON                               | 関数の呼び出しを越えて定数を伝えます                                    |
 | `parameter-pruning`                    | ON                               | 使われない関数parameterを取り除きます                                   |
-| `function-inlining`                    | ON                               | 関数呼び出しを関数本体で置き換えます                                    |
+| `function-inlining`                    | ON                               | 短くなるときに、関数呼び出しをインライン展開します                      |
 | `function-specialization`              | ON                               | 呼び出し方に合わせて関数を特殊化します                                  |
 | `field-value-propagation`              | ON                               | 安定したfieldの値を参照先へ伝えます                                     |
 | `unused-local-removal`                 | ON                               | 未使用のlocalを取り除きます                                             |
