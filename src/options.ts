@@ -39,6 +39,20 @@ export const optimizationOptionDefinitions = [
     defaultValue: true,
   },
   {
+    key: "memberAliasing",
+    name: "member-aliasing",
+    parent: "identifierOptimizations",
+    defaultValue: false,
+    // 中の関数が実行中に差し替わらないと分かっている実行環境でだけ、既定で行う。
+    defaultByRuntime: { stormworks: true },
+  },
+  {
+    key: "literalAliasing",
+    name: "literal-aliasing",
+    parent: "identifierOptimizations",
+    defaultValue: true,
+  },
+  {
     key: "statementOptimizations",
     name: "statement-optimizations",
     parent: "optimizations",
@@ -246,6 +260,15 @@ function valueFromLayer(
   return undefined;
 }
 
+function defaultValueOf(
+  definition: LeafDefinition,
+  runtimeProfile: RuntimeProfile,
+): boolean {
+  const byRuntime: Partial<Record<RuntimeProfile, boolean>> =
+    "defaultByRuntime" in definition ? definition.defaultByRuntime : {};
+  return byRuntime[runtimeProfile] ?? definition.defaultValue;
+}
+
 export function resolveMinifierMode(
   layers: OptionLayers | Readonly<MinifierMode>,
 ): ResolvedMinifierMode {
@@ -278,7 +301,7 @@ export function resolveMinifierMode(
       valueFromLayer(definition.key, cli) ??
       valueFromLayer(definition.key, config) ??
       valueFromLayer(definition.key, defaults) ??
-      definition.defaultValue;
+      defaultValueOf(definition, runtimeProfile);
   });
   optimizationOptionDefinitions
     .filter((definition) => definition.defaultValue === undefined)

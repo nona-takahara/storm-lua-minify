@@ -1,7 +1,8 @@
 import Parser from "luaparse";
 import { Chunk } from "./ast2lua";
 import { matchModuleCall } from "./linker";
-import { ResolveResult, Symbol } from "./resolver";
+import { buildRequireWrapperAst } from "./generatedAst";
+import { ResolveResult, resolveScopes, Symbol } from "./resolver";
 
 export interface LinkedModule {
   readonly ast: Chunk;
@@ -14,6 +15,10 @@ export interface LinkedProgram {
   /** `require`関数の中に、1つずつ関数で包んで置くモジュール。展開する場合は`undefined`。 */
   readonly wrappedModules?: readonly string[];
   moduleOf(moduleName: string): LinkedModule;
+  /** プログラムの先頭に置き、全モジュールから見える宣言。 */
+  readonly prelude?: LinkedModule;
+  /** 式の代わりに出力する、`prelude`の変数。 */
+  aliasOf?(expression: Parser.Expression): Parser.Identifier | undefined;
 }
 
 export interface ProgramVisitor {
@@ -26,7 +31,15 @@ export interface ProgramVisitor {
   ): void;
   reference(binding: Symbol | string, identifier: Parser.Identifier): void;
   label(symbol: Symbol, identifier: Parser.Identifier): void;
+  /** 出力に現れる式。中の式より先に呼ばれる。 */
+  expression?(expression: Parser.Expression, resolved: ResolveResult): void;
 }
+
+/** `-m`で出力する`require`関数の引数。名前は変えられない。 */
+export const REQUIRE_PARAMETERS: readonly Symbol[] = resolveScopes({
+  type: "Chunk",
+  body: [buildRequireWrapperAst([])],
+}).symbols;
 
 /** 関数の中を除いて、`return`があるか。 */
 function containsReturn(body: readonly Parser.Statement[]): boolean {
@@ -288,6 +301,13 @@ export function walkProgram(
         });
         return;
       }
+      const alias = program.aliasOf?.(node);
+      const aliasSymbol = alias && program.prelude?.resolved.symbolOf(alias);
+      if (aliasSymbol) {
+        visitor.reference(aliasSymbol, alias);
+        return;
+      }
+      visitor.expression?.(node, resolved);
       switch (node.type) {
         case "Identifier":
           reference(node);
@@ -306,7 +326,7 @@ export function walkProgram(
           expressions([node.base, node.arguments]);
           return;
         case "StringCallExpression":
-          expression(node.base);
+          expressions([node.base, node.argument]);
           return;
         case "IndexExpression":
           expressions([node.base, node.index]);
@@ -330,12 +350,20 @@ export function walkProgram(
     return { block, expression };
   };
 
-  program.wrappedModules?.forEach((moduleName) => {
-    scoped(true, () => {
-      walkModule(moduleName);
-    });
-  });
   scoped(true, () => {
+    if (program.prelude)
+      walkerOf(program.prelude.resolved).block(program.prelude.ast.body);
+    if (program.wrappedModules)
+      scoped(true, () => {
+        REQUIRE_PARAMETERS.forEach((symbol) => {
+          visitor.declare(symbol, symbol.declaration);
+        });
+        program.wrappedModules?.forEach((moduleName) => {
+          scoped(true, () => {
+            walkModule(moduleName);
+          });
+        });
+      });
     walkModule(program.entryModule);
   });
 }

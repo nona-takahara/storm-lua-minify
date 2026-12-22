@@ -9,7 +9,6 @@ import { matchModuleCall } from "./linker";
 import { bareRequireExpansion, finalReturnOf } from "./programWalk";
 import { walkExpression } from "./astWalk";
 import { KeywordLocator } from "./keywordLocator";
-import { originalNameOf } from "./transform";
 import { isPreservedComment } from "./sourceMetadata";
 import { GeneratedStatement } from "./generatedAst";
 import {
@@ -233,6 +232,23 @@ function addStatement(
   )
     result.add(";");
   addWithSeparator(result, statement, "\n");
+}
+
+/** `property.getText("...")`など、ゲームがソースから読み取る呼び出しか。 */
+export function isPropertyCall(
+  expression: Parser.Expression,
+  isGlobal: (identifier: Parser.Identifier) => boolean,
+): boolean {
+  return (
+    (expression.type === "CallExpression" ||
+      expression.type === "TableCallExpression" ||
+      expression.type === "StringCallExpression") &&
+    (expression.base.type === "MemberExpression" ||
+      expression.base.type === "IndexExpression") &&
+    expression.base.base.type === "Identifier" &&
+    expression.base.base.name === "property" &&
+    isGlobal(expression.base.base)
+  );
 }
 
 export class MinifyFile {
@@ -761,6 +777,13 @@ export class MinifyFile {
     expression: Parser.Expression,
     argOptions?: ExpressionOptoions,
   ): SourceNode {
+    const alias = this.minifier.aliasNameOf(expression);
+    if (alias)
+      return this.sourceNodeHelper(
+        expression,
+        alias,
+        expression.type === "Identifier" ? expression.name : undefined,
+      );
     const verbatim = this.isStormworksPropertyCall(expression);
     if (verbatim)
       walkExpression(expression, {
@@ -782,14 +805,9 @@ export class MinifyFile {
   private isStormworksPropertyCall(expression: Parser.Expression): boolean {
     return (
       this.mode.runtimeProfile === "stormworks" &&
-      (expression.type === "CallExpression" ||
-        expression.type === "TableCallExpression" ||
-        expression.type === "StringCallExpression") &&
-      (expression.base.type === "MemberExpression" ||
-        expression.base.type === "IndexExpression") &&
-      expression.base.base.type === "Identifier" &&
-      expression.base.base.name === "property" &&
-      this.minifier.isGlobalReference(this.moduleName, expression.base.base)
+      isPropertyCall(expression, (identifier) =>
+        this.minifier.isGlobalReference(this.moduleName, identifier),
+      )
     );
   }
 
@@ -927,6 +945,7 @@ export class MinifyFile {
       if (
         (only?.type === "StringLiteral" ||
           only?.type === "TableConstructorExpression") &&
+        !this.minifier.aliasNameOf(only) &&
         !this.verbatimExpressions.has(expression)
       )
         return this.sourceNodeHelper(expression, [
@@ -953,9 +972,12 @@ export class MinifyFile {
           return replacement;
         }
       }
+      const argument = this.formatExpression(expression.argument);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
-        this.formatExpression(expression.argument),
+        ...(this.minifier.aliasNameOf(expression.argument)
+          ? ["(", argument, ")"]
+          : [argument]),
       ]);
     } else if (expression.type == "IndexExpression") {
       const name = this.verbatimExpressions.has(expression)
@@ -1133,6 +1155,7 @@ export class MinifyFile {
   private formatBase(base: Parser.Expression): SourceNode {
     const type = base.type;
     const canStandAsBase =
+      this.minifier.aliasNameOf(base) !== undefined ||
       type == "Identifier" ||
       type == "MemberExpression" ||
       type == "IndexExpression" ||
@@ -1176,14 +1199,10 @@ export class MinifyFile {
   // 短縮名が無い場合は元の名前のまま出力する。
   private generateIdentifier(nameItem: Parser.Identifier): SourceNode {
     const renamed = this.minifier.nameOf(nameItem);
-    // #8bのエイリアス化はノードの`.name`自体を書き換えるため、loc（元のソース上の
-    // 位置）はそのままでもnameItem.nameはもう元の識別子名ではない。Source Mapの
-    // namesフィールドには常に「元のソースで書かれていた名前」を載せる必要がある。
-    const originalName = originalNameOf(nameItem) ?? nameItem.name;
     return this.sourceNodeHelper(
       nameItem,
       renamed ?? nameItem.name,
-      originalName,
+      nameItem.name,
     );
   }
 }

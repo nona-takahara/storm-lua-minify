@@ -209,6 +209,7 @@ describe("localized specialization budget", () => {
         requireWrapper: true,
         functionInlining: false,
         globalAliasing: false,
+        literalAliasing: false,
         collectOptimizationDiagnostics: true,
       };
       const baseline = minifyTemporaryLuaProject(files, {

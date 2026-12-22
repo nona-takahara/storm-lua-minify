@@ -24,7 +24,7 @@ interface Internals {
   transformLinkedModules: (this: Internals) => void;
   planFinalFieldRenames: (this: Internals) => void;
   finishOutput: (this: Internals) => SourceNode;
-  printModuleWithRequireWrapper: (this: Internals) => SourceNode;
+  printProgram: (this: Internals) => SourceNode;
   parseOnce: (this: Internals) => SourceNode;
   parseCostSnapshot: (this: Internals) => SourceNode;
   forkCostSnapshot: (this: Internals, source: Minifier) => void;
@@ -250,7 +250,7 @@ describe("cost evaluation snapshots", () => {
   );
 
   test("reuses printing for an empty field gate only after all producers finish", () => {
-    const print = vi.spyOn(prototype, "printModuleWithRequireWrapper");
+    const print = vi.spyOn(prototype, "printProgram");
     const evaluate = vi.spyOn(prototype, "evaluateCostVariant");
     const result = run({ "main.lua": "return external()" });
     expect(result.code).toContain("external()");

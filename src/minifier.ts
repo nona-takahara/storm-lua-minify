@@ -3,20 +3,38 @@ import Parser, { Comment, Options } from "luaparse";
 import path from "path";
 import fs from "fs";
 import { SourceNode } from "source-map";
-import { Chunk, MinifyFile } from "./ast2lua";
-import { findModuleReferences, ModuleReference } from "./linker";
+import { Chunk, MinifyFile, isKeyword, isPropertyCall } from "./ast2lua";
+import {
+  findModuleReferences,
+  ModuleReference,
+  RESERVED_MODULE_FUNCTION_NAMES,
+} from "./linker";
+import {
+  identifierText,
+  shortestNumber,
+  shortestString,
+} from "./shortestLiteral";
 import {
   resolveScopes,
   ResolveResult,
   Symbol as LocalSymbol,
 } from "./resolver";
 import { assignNames, NameAssignment } from "./renamer";
-import { LinkedModule, LinkedProgram } from "./programWalk";
+import { LinkedModule, LinkedProgram, REQUIRE_PARAMETERS } from "./programWalk";
 import {
   collectProgramWrittenGlobals,
   collectRenameableGlobals,
+  dynamicGlobalAccess,
 } from "./globalRename";
-import { insertGlobalAliases } from "./transform";
+import { STANDARD_GLOBALS } from "./runtimeGlobals";
+import {
+  AliasKind,
+  AliasPlan,
+  AliasPlanner,
+  aliasSymbols,
+  chooseAliases,
+  createAliasPlanner,
+} from "./aliases";
 import { SourceMetadata } from "./sourceMetadata";
 import { markTruncatedExpressions } from "./truncatedCall";
 import { removeUnusedLocals } from "./removeUnused";
@@ -152,6 +170,8 @@ class CostVariantProgress implements CompilationProgress {
 /** 書き換えの有無を`effectiveGates`に記録している変換。 */
 const OBSERVED_GATES: ReadonlySet<CostGateKey> = new Set<CostGateKey>([
   "globalAlias",
+  "memberAlias",
+  "literalAlias",
   "exportDce",
   "constantPropagation",
   "constantEvaluation",
@@ -183,6 +203,8 @@ export class Minifier {
   private readonly moduleResolve = new Map<string, ResolveResult>();
   /** 全モジュールの新しい名前。最後のAST変換が終わった後に決める。 */
   private names?: NameAssignment;
+  /** 先頭にまとめて宣言する別名。名前と一緒に決める。 */
+  private aliasPlan?: AliasPlan;
   private readonly moduleMetadata = new Map<string, SourceMetadata>();
   private readonly diagnosticCollector?: OptimizationDiagnosticCollector;
   /** 候補として作られたとき、どの変換を試すか。`undefined`なら候補を選ぶ側。 */
@@ -515,7 +537,10 @@ export class Minifier {
       ":" +
       (this.wholeProgramFieldRenamesValue?.shortenedFields
         ? "renamed"
-        : "plain");
+        : "plain") +
+      (["globalAlias", "memberAlias", "literalAlias"] as const)
+        .map((gate) => (this.gateOpen(gate) ? ":" + gate : ""))
+        .join("");
     const output = this.finishOutput(cache.printed.get(printKey));
     cache.printed.set(printKey, output);
     return output;
@@ -642,10 +667,9 @@ export class Minifier {
     this.progress?.addSteps(1);
     this.progress?.startStep("Generate Lua and source map");
     if (cachedOutput) return cachedOutput;
+    this.chooseNames();
     this.hoistedComments.clear();
-    const printed = this.mode.requireWrapper
-      ? this.printModuleWithRequireWrapper()
-      : this.printModule(this.entryModule);
+    const printed = this.printProgram();
     const result = this.withHoistedComments(printed);
 
     this.moduleSourceText.forEach((v, k) => {
@@ -1304,6 +1328,7 @@ export class Minifier {
     this.modulePasses.clear();
     this.wholeProgramObjectsCache = undefined;
     this.names = minifier.names;
+    this.aliasPlan = minifier.aliasPlan;
     copyMap(minifier.moduleMetadata, this.moduleMetadata);
     this.linkedAstGeneration = minifier.linkedAstGeneration;
     minifier.effectiveGates.forEach((gate) => this.effectiveGates.add(gate));
@@ -1404,6 +1429,12 @@ export class Minifier {
     return this.names?.nameOf(identifier);
   }
 
+  /** 式の代わりに出力する別名。 */
+  aliasNameOf(expression: Parser.Expression): string | undefined {
+    const variable = this.aliasPlan?.aliasOf(expression);
+    return variable && this.nameOf(variable);
+  }
+
   /** `function t:f()`を`function t.f(<名前>)`として出力するとき、その引数の名前。 */
   explicitSelfOf(fn: Parser.FunctionDeclaration): string | undefined {
     return this.names?.explicitSelfOf(fn);
@@ -1436,8 +1467,10 @@ export class Minifier {
   }
 
   /** 出力に現れる順序と入れ子で、全モジュールを1つのプログラムとして見る。 */
-  private linkedProgram(): LinkedProgram {
+  private linkedProgram(aliases?: AliasPlan): LinkedProgram {
     return {
+      prelude: aliases?.prelude,
+      aliasOf: aliases && ((expression) => aliases.aliasOf(expression)),
       entryModule: this.entryModule,
       wrappedModules: this.mode.requireWrapper
         ? this.wrappedModuleNames()
@@ -1454,9 +1487,8 @@ export class Minifier {
   }
 
   /** 現在のASTに対して、全モジュールのlocalと内部グローバルの名前を決める。 */
-  private assignProgramNames(): NameAssignment | undefined {
-    if (!this.mode.localRenaming && !this.mode.globalRenaming) return undefined;
-    const keepNames = new Set<LocalSymbol>();
+  private assignProgramNames(aliases?: AliasPlan): NameAssignment {
+    const keepNames = new Set<LocalSymbol>(REQUIRE_PARAMETERS);
     this.moduleResolve.forEach((resolved, moduleName) => {
       const metadata = this.getSourceMetadata(moduleName);
       resolved.symbols.forEach((symbol) => {
@@ -1464,7 +1496,8 @@ export class Minifier {
           keepNames.add(symbol);
       });
     });
-    return assignNames(this.linkedProgram(), {
+    return assignNames(this.linkedProgram(aliases), {
+      generatedLocals: new Set(aliasSymbols(aliases)),
       renameLocals: this.mode.localRenaming,
       allowLocalNameReuse:
         this.mode.localNameReuse && this.lifetimeChangesAllowed(),
@@ -1480,15 +1513,71 @@ export class Minifier {
               ...(this.mode.neverRenameGlobals ?? []),
               ...this.annotationProtectedGlobals(),
             ]),
+            this.mode.runtimeProfile,
           )
         : new Set(),
-      reservedGlobalNames: new Set([
-        ...(this.mode.neverRenameGlobals ?? []),
-        // `require`関数の引数。この中に置くモジュールからは、同じ名前の
-        // グローバルが見えない。
-        ...(this.mode.requireWrapper ? ["m", "r"] : []),
-      ]),
+      reservedGlobalNames: new Set([...(this.mode.neverRenameGlobals ?? [])]),
     });
+  }
+
+  private aliasPlanner(): AliasPlanner | undefined {
+    const access = dynamicGlobalAccess(
+      this.moduleResolve.values(),
+      this.mode.runtimeProfile,
+    );
+    const replaceable = access === "replaced";
+    const kinds = new Set<AliasKind>();
+    if (this.gateOpen("globalAlias") && !replaceable) kinds.add("global");
+    if (this.gateOpen("memberAlias") && !replaceable) kinds.add("member");
+    if (this.gateOpen("literalAlias")) kinds.add("literal");
+    if (kinds.size === 0) return undefined;
+
+    // 書き込みのあるグローバルは、先頭で読むと書き込む前の値になる（#102）。
+    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、必ず含める。
+    const excluded = new Set([
+      ...RESERVED_MODULE_FUNCTION_NAMES,
+      // `-m`で出力する`require`関数が書き込む。
+      "package",
+      // Keep property call spelling for the Stormworks source-layout constraint.
+      ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
+      ...collectProgramWrittenGlobals(this.moduleResolve),
+      ...(this.mode.neverRenameGlobals ?? []),
+      ...this.annotationProtectedGlobals(),
+    ]);
+    return createAliasPlanner(this.linkedProgram(), {
+      kinds,
+      modules: this.linkOrder.map((name) => this.linkedModule(name)),
+      canAliasGlobal: (name) =>
+        !excluded.has(name) &&
+        (access !== "loaded" || STANDARD_GLOBALS.has(name)),
+      isVerbatimCall: (expression, resolved) =>
+        this.mode.runtimeProfile === "stormworks" &&
+        isPropertyCall(expression, (identifier) =>
+          resolved.isGlobalReference(identifier),
+        ),
+      literalText: (literal) => {
+        if (literal.type === "NumericLiteral")
+          return shortestNumber(literal.raw);
+        if (literal.type !== "StringLiteral") return literal.raw;
+        const rename = this.getFieldRename(literal);
+        return rename ? JSON.stringify(rename.name) : shortestString(literal);
+      },
+      printsAsName: (key) => {
+        if (this.getFieldRename(key)) return true;
+        const name = identifierText(key);
+        return name !== undefined && !isKeyword(name);
+      },
+    });
+  }
+
+  /** ASTを変える処理がすべて終わった後に、別名と名前を決める。 */
+  private chooseNames(): void {
+    const { plan, names } = chooseAliases(this.aliasPlanner(), (aliases) =>
+      this.assignProgramNames(aliases),
+    );
+    this.aliasPlan = plan;
+    this.names = names;
+    plan?.kinds.forEach((kind) => this.effectiveGates.add(`${kind}Alias`));
   }
 
   private lifetimeChangesAllowed(): boolean {
@@ -1498,46 +1587,8 @@ export class Minifier {
     );
   }
 
-  /**
-   * Transformパス（#8b, #9）: モジュールごとにASTレベルの最適化を適用し、最後に
-   * 名前を決める。名前は、このパスが確定させた最終的な文構造を前提に割り当てる。
-   *
-   * 実行順序は 8b（エイリアス挿入）→ #9（local宣言のまとめ上げ）。
-   * 8bが挿入する複数の1変数1式local文は、#9のまとめ上げ対象としてそのまま
-   * 束ねられるため、8bを先に行うことで両者の効果が重なる。
-   *
-   * 8bは新しい識別子ノードを生成するため、直後にResolveパスを再実行する。
-   * 怠ると、エイリアス宣言とそれを使う文を#9が1つのlocal文にまとめてしまい、
-   * 束縛される前のエイリアスを参照する形になる。
-   */
+  /** Transformパス（#9）: モジュールごとに、文の並びをまとめる。 */
   private transformAll() {
-    // Global bindings are shared across linked modules. A name written in one
-    // module is therefore program-owned even when another module only reads it;
-    // treating that reader as an external-global alias candidate can capture
-    // the value before the defining module runs (#102).
-    const programWrittenGlobals = collectProgramWrittenGlobals(
-      this.moduleResolve,
-    );
-    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、必ず含める。
-    const excludeGlobalNames = new Set([
-      // Keep property call spelling for the Stormworks source-layout constraint.
-      ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
-      ...programWrittenGlobals,
-      ...(this.mode.neverRenameGlobals ?? []),
-      ...this.annotationProtectedGlobals(),
-    ]);
-    if (this.gateOpen("globalAlias"))
-      this.linkOrder.forEach((moduleName) => {
-        const { ast } = this.linkedModule(moduleName);
-        this.passesFor(moduleName).run("global-alias", (currentResolve) => {
-          const changed = insertGlobalAliases(ast, currentResolve, {
-            excludeNames: excludeGlobalNames,
-          });
-          if (changed) this.effectiveGates.add("globalAlias");
-          return { changed, invalidatesResolve: changed };
-        });
-      });
-
     const schedules =
       this.gateOpen("localMerge") ||
       this.gateOpen("localHoist") ||
@@ -1647,7 +1698,6 @@ export class Minifier {
 
       this.progress?.tick();
     });
-    this.names = this.assignProgramNames();
   }
 
   /**
@@ -1937,16 +1987,17 @@ export class Minifier {
     );
   }
 
-  private printModuleWithRequireWrapper(): SourceNode {
-    const moduleNames = this.wrappedModuleNames();
-    const wrapperAst = buildRequireWrapperAst(moduleNames);
+  private printProgram(): SourceNode {
     const entryAst = this.moduleAST.get(this.entryModule);
     const entryFileName = this.moduleNameAndFileName.get(this.entryModule);
     if (!entryAst || !entryFileName) {
       throw new Error(this.entryModule + " is not found");
     }
     const statements: GeneratedStatement[] = [
-      wrapperAst,
+      ...(this.aliasPlan?.prelude.ast.body ?? []),
+      ...(this.mode.requireWrapper
+        ? [buildRequireWrapperAst(this.wrappedModuleNames())]
+        : []),
       { type: "ModuleSplice", moduleName: this.entryModule },
     ];
     return new MinifyFile(

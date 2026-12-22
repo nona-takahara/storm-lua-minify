@@ -21,6 +21,7 @@ function renameable(
         ]),
       ),
       new Set(neverRename),
+      "stormworks",
     ),
   ];
 }
