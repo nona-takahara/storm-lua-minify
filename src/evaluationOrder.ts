@@ -28,13 +28,6 @@ export const SINGLE_RESULT_FUNCTIONS: ReadonlySet<string> = new Set([
     (name) => `string.${name}`,
   ),
   "table.concat",
-  "input.getNumber",
-  "input.getBool",
-  "property.getNumber",
-  "property.getBool",
-  "property.getText",
-  "screen.getWidth",
-  "screen.getHeight",
 ]);
 
 /** 引数だけで結果が決まるか、変わりうる状態を読むだけの関数。 */

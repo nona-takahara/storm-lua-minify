@@ -126,16 +126,30 @@ describe("member aliases", () => {
     minify(source, { globalAliasing: false, literalAliasing: false });
 
   test.each([
-    ["the table is tested for existence", "if input then return end"],
     ["the table is passed on", "print(input)"],
     ["the function is replaced", "function input.getNumber()end"],
     ["the function is assigned", "input.getNumber=print"],
-    ["both kinds of script are mentioned", "server.announce('a','b')"],
   ])("are not made when %s", (_label, statement) => {
     const code = members(
       `${repeat("print(input.getNumber(1))", 9)}\n${statement}`,
     );
     expect(code.match(/input\.getNumber\(/g)?.length).toBeGreaterThanOrEqual(9);
+  });
+
+  test.each([
+    ["the table is only tested", "if input and not output then return end"],
+    ["the table is compared", "print(input==nil)"],
+    ["other tables are used too", "server.announce('a','b')"],
+  ])("are made when %s", (_label, statement) => {
+    const code = members(
+      `${repeat("print(input.getNumber(1))", 9)}\n${statement}`,
+    );
+    expect(code.match(/input\.getNumber/g)).toHaveLength(1);
+  });
+
+  test("do not depend on the name of the table", () => {
+    const code = members(repeat("print(unknownLibrary.compute(1))", 9));
+    expect(code.match(/unknownLibrary/g)).toHaveLength(1);
   });
 
   test("are off by default for plain Lua", () => {
