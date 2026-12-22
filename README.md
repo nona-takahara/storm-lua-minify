@@ -181,6 +181,8 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua
 ```
 
+指定しなくても守る名前は、`stormworks`での`property`だけです。ゲームがソースの文字を直接読み取るためです。
+
 `_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません。
 
 ### 機能グループ
