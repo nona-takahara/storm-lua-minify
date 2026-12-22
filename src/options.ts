@@ -143,6 +143,13 @@ export const optimizationOptionDefinitions = [
     defaultValue: true,
   },
   {
+    key: "moduleSharing",
+    name: "module-sharing",
+    parent: "functionOptimizations",
+    // 正規の展開方法は、その場へのインライン展開。
+    defaultValue: false,
+  },
+  {
     key: "objectOptimizations",
     name: "object-optimizations",
     parent: "optimizations",

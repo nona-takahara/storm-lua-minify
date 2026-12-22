@@ -26,6 +26,13 @@ interface CostGateDefinition {
 // every downstream transformation that may expose its savings is still active.
 export const costGates = [
   {
+    key: "moduleSharing",
+    label: "module sharing",
+    pass: "module-sharing-final-cost",
+    stage: "print",
+    enabled: (mode) => mode.moduleSharing && !mode.requireWrapper,
+  },
+  {
     key: "fieldRename",
     label: "field renaming",
     pass: "whole-program-field-rename-final-cost",

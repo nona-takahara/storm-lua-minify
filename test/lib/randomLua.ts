@@ -526,8 +526,16 @@ export interface RandomLuaProject {
   readonly combined: string;
 }
 
-/** 複数のファイルがグローバルと戻り値を通して関わるプロジェクトを作る。 */
-export function randomLuaProject(seed: number, size = 15): RandomLuaProject {
+/**
+ * 複数のファイルがグローバルと戻り値を通して関わるプロジェクトを作る。`repeats`なら、
+ * 同じモジュールを何か所でも読み込む。`combined`は読み込むたびに本体を実行するので、
+ * `-m`の動作とは一致しない。
+ */
+export function randomLuaProject(
+  seed: number,
+  size = 15,
+  repeats = false,
+): RandomLuaProject {
   const globals = new Map<string, Binding>();
   const modules = ["one", "two", "three"].map((name, index) => ({
     name,
@@ -538,17 +546,37 @@ export function randomLuaProject(seed: number, size = 15): RandomLuaProject {
     main.declareTopLevel(name, result);
   });
   const rest = main.generate();
-  const load = (value: (module: { name: string; source: string }) => string) =>
-    modules
-      .map((module) => `local ${module.name}=${value(module)}\n`)
-      .join("") + rest;
+  /** `require`する式を`value`で作り、ファイル名ごとの中身を返す。 */
+  const load = (value: (name: string) => string) => {
+    const again = repeats
+      ? `\nlocal again=${value("two")}\n${value("two")}\nout(type(${value("one")}),type(again))\n`
+      : "";
+    return (
+      modules.map(({ name }) => `local ${name}=${value(name)}\n`).join("") +
+      rest +
+      again
+    );
+  };
+  const sourceOf = (
+    name: string,
+    value: (dependency: string) => string,
+  ): string => {
+    const source = modules.find((module) => module.name === name)?.source ?? "";
+    return repeats && name === "three"
+      ? `out(type(${value("one")}))\n${source}`
+      : source;
+  };
+  const required = (name: string) => `require("${name}")`;
+  const expanded = (name: string): string =>
+    `(function()\n${sourceOf(name, expanded)}end)()`;
   return {
     files: {
-      "main.lua": load(({ name }) => `require("${name}")`),
+      "main.lua": load(required),
       ...Object.fromEntries(
-        modules.map(({ name, source }) => [`${name}.lua`, source]),
+        modules.map(({ name }) => [`${name}.lua`, sourceOf(name, required)]),
       ),
     },
-    combined: load(({ source }) => `(function()\n${source}end)()`),
+    // `require`の文は、式を展開すると前の文の続きとして読まれるので、区切りを置く。
+    combined: load(expanded).replaceAll("\n(function()", "\n;(function()"),
   };
 }

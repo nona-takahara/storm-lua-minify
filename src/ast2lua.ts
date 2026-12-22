@@ -492,6 +492,8 @@ export class MinifyFile {
       return undefined;
     }
 
+    if (this.minifier.sharedFunctionOf(moduleRef.moduleName)) return undefined;
+
     const spliced = this.minifier.splitModuleForStatementSplice(
       moduleRef.moduleName,
     );
@@ -540,6 +542,7 @@ export class MinifyFile {
     }
     // `return`をそのまま展開すると、呼び出し元まで終わらせてしまう。
     const { moduleName } = moduleRef;
+    if (this.minifier.sharedFunctionOf(moduleName)) return undefined;
     const expansion = bareRequireExpansion(
       this.minifier.moduleBody(moduleName),
     );
@@ -1182,8 +1185,14 @@ export class MinifyFile {
     }
 
     if (!this.mode.requireWrapper) {
-      // SLモード（無オプション）: requireもキャッシュせずその場展開する
-      // （挙動互換性のため、ホイストした共有ローカルへの参照にはしない）。
+      const shared = this.minifier.sharedFunctionOf(ref.moduleName);
+      if (shared)
+        return this.sourceNodeHelper(expression, [
+          this.generateIdentifier(shared),
+          "()",
+        ]);
+      // SLモード（無オプション）: requireもキャッシュせず、読み込むたびに実行する
+      // （挙動互換性のため、結果を持つ共有ローカルへの参照にはしない）。
       // 式の位置に置けるようにIIFEで包む。
       const body = this.minifier.printModuleInline(ref.moduleName);
       const result = this.sourceNodeHelper(expression, "(function()");
