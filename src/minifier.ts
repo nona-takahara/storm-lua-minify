@@ -300,6 +300,12 @@ export class Minifier {
     return this.parseOnce();
   }
 
+  /** `require`先も含めて、プログラムが代入しているグローバルの名前。何も書き換えない。 */
+  assignedGlobals(): ReadonlySet<string> {
+    this.loadModules();
+    return collectProgramWrittenGlobals(this.moduleResolve);
+  }
+
   /**
    * Evaluate cost-gated transforms as one coalition, then remove a gate only
    * when its absence makes the complete final output strictly shorter.

@@ -26,7 +26,14 @@ export function createCliProgram(): Command {
     .version("0.11.0")
     .description("A Lua minifier also outputs source map")
     .argument("[files...]", "Lua input files")
-    .option("--config <path>", "JSON configuration file")
+    .option(
+      "--config <path>",
+      "JSON configuration file (with --init, the file to create)",
+    )
+    .option(
+      "--init",
+      "Create a configuration file that protects every global the input files assign, without minifying",
+    )
     .addOption(
       new Option("--runtime-profile <profile>", "Target runtime semantics")
         .choices(["stormworks", "lua53"])

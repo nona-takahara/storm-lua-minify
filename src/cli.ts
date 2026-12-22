@@ -9,6 +9,7 @@ import { createCliProgram } from "./cliOptions";
 import { loadConfiguration } from "./config";
 import { MinifierMode, resolveMinifierMode } from "./options";
 import { CliProgress, progressEnabled } from "./cliProgress";
+import { createConfiguration, DEFAULT_CONFIGURATION_FILE } from "./setup";
 
 const program = createCliProgram();
 
@@ -25,6 +26,7 @@ const luaparseSetting: Partial<Options> = {
 
 type CliOptions = Omit<MinifierMode, "requiredWhitespace"> & {
   config?: string;
+  init?: boolean;
   neverRenameGlobal?: string[];
   neverRenameField?: string[];
   progress?: boolean;
@@ -34,6 +36,7 @@ type CliOptions = Omit<MinifierMode, "requiredWhitespace"> & {
 
 const {
   config: configPath,
+  init,
   neverRenameGlobal,
   neverRenameField,
   progress: progressOption,
@@ -48,6 +51,11 @@ if (neverRenameField !== undefined)
   cliMode.neverRenameFields = new Set(neverRenameField);
 if (requiredWhitespace !== undefined)
   cliMode.requiredWhitespace = requiredWhitespace === "space" ? " " : "\n";
+
+if (init) {
+  initialize(configPath ?? DEFAULT_CONFIGURATION_FILE);
+  process.exit();
+}
 
 const configuration = configPath
   ? loadConfiguration(configPath)
@@ -113,3 +121,30 @@ luaFiles.forEach((fileName, fileIndex) => {
     console.error("No such file: " + fileName);
   }
 });
+
+/** 入力ファイルを調べて設定ファイルを作る。既にあるファイルは上書きしない。 */
+function initialize(outputPath: string): void {
+  if (luaFiles.length === 0)
+    program.error("error: --init needs at least one Lua input file");
+  const missing = luaFiles.find((fileName) => !fs.existsSync(fileName));
+  if (missing !== undefined) program.error(`error: No such file: ${missing}`);
+  if (fs.existsSync(outputPath))
+    program.error(
+      `error: ${outputPath} already exists; remove it or choose another file with --config`,
+    );
+  const names = luaFiles.flatMap((fileName) => [
+    ...new Minifier(fileName, luaparseSetting, cliMode).assignedGlobals(),
+  ]);
+  const configuration = createConfiguration(program, names);
+  fs.writeFileSync(
+    outputPath,
+    JSON.stringify(configuration, undefined, 2) + "\n",
+    { flag: "wx" },
+  );
+  console.log(
+    `Created ${outputPath}.\n` +
+      "never-rename-globals lists every global the program assigns. " +
+      "Remove the names that may be shortened, and keep the names the game " +
+      "or other programs use.",
+  );
+}

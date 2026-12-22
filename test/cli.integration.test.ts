@@ -187,3 +187,134 @@ describe("CLI configuration and output contract", () => {
     );
   });
 });
+
+describe("--init", () => {
+  const files = {
+    "main.lua": `
+      require("helper")
+      g_savedata={count=0}
+      function onTick()longHelperName()longHelperName()print(g_savedata.count)end
+      onTick()`,
+    "helper.lua":
+      "function longHelperName()longCounter=(longCounter or 0)+1 end",
+  };
+  const readConfiguration = (directory: string, name: string) =>
+    JSON.parse(fs.readFileSync(path.join(directory, name), "utf8")) as Record<
+      string,
+      unknown
+    >;
+
+  test("lists every assigned global and changes no name until one is removed", () => {
+    const project = createTemporaryLuaProject(files);
+    const result = runCli(project.directory, ["--init", "main.lua"]);
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(fs.existsSync(path.join(project.directory, "main.min.lua"))).toBe(
+      false,
+    );
+    const name = "storm-lua-minify.json";
+    const configuration = readConfiguration(project.directory, name);
+    expect(configuration).toEqual({
+      "runtime-profile": "stormworks",
+      "global-renaming": true,
+      "never-rename-globals": [
+        "g_savedata",
+        "longCounter",
+        "longHelperName",
+        "onTick",
+      ],
+    });
+
+    const minify = () => {
+      const { status } = runCli(project.directory, [
+        "--config",
+        name,
+        "main.lua",
+      ]);
+      expect(status).toBe(0);
+      return fs.readFileSync(
+        path.join(project.directory, "main.min.lua"),
+        "utf8",
+      );
+    };
+    const untouched = minify();
+    expect(untouched).toContain("longCounter");
+    expect(untouched).toContain("onTick");
+    fs.writeFileSync(
+      path.join(project.directory, name),
+      JSON.stringify({
+        ...configuration,
+        "never-rename-globals": ["g_savedata", "onTick"],
+      }),
+    );
+    const shortened = minify();
+    expect(shortened).not.toContain("longCounter");
+    expect(shortened).toContain("onTick");
+    expect(shortened).toContain("g_savedata");
+  });
+
+  test("keeps the other options given on the command line", () => {
+    const project = createTemporaryLuaProject(files);
+    const result = runCli(project.directory, [
+      ...["--init", "--config", "custom.json", "-m", "--progress"],
+      ...["--runtime-profile", "lua53", "--required-whitespace", "lf"],
+      ...["--no-function-inlining", "--source-mapping-url-style", "strict"],
+      ...["--never-rename-global", "shared", "--never-rename-field", "id"],
+      "main.lua",
+    ]);
+    expect(result.status).toBe(0);
+    expect(readConfiguration(project.directory, "custom.json")).toEqual({
+      "runtime-profile": "lua53",
+      "required-whitespace": "lf",
+      "global-renaming": true,
+      "require-wrapper": true,
+      "function-inlining": false,
+      "source-mapping-url-style": "strict",
+      "never-rename-fields": ["id"],
+      "never-rename-globals": [
+        "g_savedata",
+        "longCounter",
+        "longHelperName",
+        "onTick",
+        "shared",
+      ],
+    });
+    expect(
+      runCli(project.directory, ["--config", "custom.json", "main.lua"]).status,
+    ).toBe(0);
+  });
+
+  test("combines the names of every input file", () => {
+    const project = createTemporaryLuaProject({
+      "one.lua": "first=1 shared=1",
+      "two.lua": "second=2 shared=2",
+    });
+    runCli(project.directory, ["--init", "one.lua", "two.lua"]);
+    expect(
+      readConfiguration(project.directory, "storm-lua-minify.json")[
+        "never-rename-globals"
+      ],
+    ).toEqual(["first", "second", "shared"]);
+  });
+
+  test.each([
+    ["an existing file", ["main.lua"], { "storm-lua-minify.json": "keep" }],
+    ["no input files", [], {}],
+    ["a missing input file", ["main.lua", "missing.lua"], {}],
+    ["invalid Lua", ["broken.lua"], { "broken.lua": "local =" }],
+  ])("writes nothing for %s", (_name, args, extra) => {
+    const project = createTemporaryLuaProject({ ...files, ...extra });
+    const before = fs.readdirSync(project.directory);
+    const result = runCli(project.directory, ["--init", ...args]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr.trim()).not.toBe("");
+    expect(fs.readdirSync(project.directory)).toEqual(before);
+    if ("storm-lua-minify.json" in extra)
+      expect(
+        fs.readFileSync(
+          path.join(project.directory, "storm-lua-minify.json"),
+          "utf8",
+        ),
+      ).toBe("keep");
+  });
+});
