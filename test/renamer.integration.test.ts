@@ -57,7 +57,7 @@ describe("liveness-based identifier coloring", () => {
     });
 
     expect(result.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local a=2 use(a)",
+      "local a=1use(a)local a=2use(a)",
     );
     expect(result.map.names).toEqual(
       expect.arrayContaining(["first", "second"]),
@@ -111,10 +111,10 @@ describe("liveness-based identifier coloring", () => {
     });
 
     expect(preserved.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local b=2 use(b)",
+      "local a=1use(a)local b=2use(b)",
     );
     expect(optedIn.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local a=2 use(a)",
+      "local a=1use(a)local a=2use(a)",
     );
   });
 
