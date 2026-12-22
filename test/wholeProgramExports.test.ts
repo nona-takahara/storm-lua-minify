@@ -72,7 +72,7 @@ return first.used()+second.used()
       `local exports={} exports.dead=mark("initializer") return exports`,
       `local log={} function mark(value) log[#log+1]=value return value end require("dependency") return table.concat(log,",")`,
     );
-    expect(result.code).toContain('mark("initializer")');
+    expect(result.code).toContain('mark"initializer"');
     expect(result.code).not.toContain("exports.dead=");
     expectLuaProjectOutput(result, "true\tinitializer\n");
     expect(result.minifier.optimizationDiagnostics).toContainEqual(
@@ -294,7 +294,7 @@ return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
     );
-    expect(result.code).toMatch(/local\s+value=2\s+return\s+value/);
+    expect(result.code).toMatch(/local\s+value=2\s*return\s+value/);
     expect(result.code).not.toContain("value=1");
     expectLuaProjectOutput(result, "true\t2\n");
     expect(result.code).not.toContain("exports.dead");
@@ -343,7 +343,7 @@ return exports
       `local exports={} exports["used"]=1 exports["dead"]=2 return exports`,
       `local dependency=require("dependency") return dependency["used"]`,
     );
-    expect(result.code).toContain('exports["used"]=1');
+    expect(result.code).toContain("exports.used=1");
     expect(result.code).not.toContain('exports["dead"]=2');
   });
 

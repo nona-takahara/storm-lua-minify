@@ -6,10 +6,16 @@ import Parser, { Comment } from "luaparse";
 import { SourceNode } from "source-map";
 import { Minifier, MinifierMode } from "./minifier";
 import { staticStringArgument } from "./linker";
+import { walkExpression } from "./astWalk";
 import { KeywordLocator } from "./keywordLocator";
 import { originalNameOf } from "./transform";
 import { isPreservedComment } from "./sourceMetadata";
 import { GeneratedStatement } from "./generatedAst";
+import {
+  identifierText,
+  shortestNumber,
+  shortestString,
+} from "./shortestLiteral";
 import { isTruncated } from "./truncatedCall";
 
 export type Chunk = Parser.Chunk & {
@@ -158,65 +164,23 @@ export function isKeyword(id: string) {
   return false;
 }
 
-// 末尾が16進整数リテラル（0x/0Xの後に16進数字が1つ以上続く）かどうか。
-// a〜fは識別子の文字集合とも重なるため、isNeedSeparatorのalpha分岐だけでは
-// 区別できない（#53）。
-const HEX_INT_LITERAL_TAIL = /0[xX][0-9a-fA-F]+$/;
-
-function isNeedSeparator(a: string, b: string) {
-  const lastCharA = a.slice(-1);
-  const firstCharB = b.charAt(0);
-
-  const regexAlphaUnderscore = /[a-zA-Z_]/;
-  const regexAlphaNumUnderscore = /[a-zA-Z0-9_]/;
-  const regexDigits = /[0-9]/;
-
-  if (lastCharA == "" || firstCharB == "") {
-    return false;
-  }
-  if (regexAlphaUnderscore.test(lastCharA)) {
-    if (regexAlphaNumUnderscore.test(firstCharB)) {
-      // e.g. `while` + `1`
-      // e.g. `local a` + `local b`
-      return true;
-    }
-    if (firstCharB == "." && HEX_INT_LITERAL_TAIL.test(a)) {
-      // e.g. `0xff` + `..` : 16進の浮動小数点(`0xff.8`)も読めてしまうため、
-      // 続く`.`をそのまま出すと`0xff.`まで数値として読まれ、10進では起きない
-      // 区切り落ち（malformed number）になる（#53）。
-      return true;
-    }
-    // e.g. `not` + `(2>3 or 3<2)`
-    // e.g. `x` + `^`
-    return false;
-  }
-  if (regexDigits.test(lastCharA)) {
-    if (
-      firstCharB == "(" ||
-      !(firstCharB == "." || regexAlphaUnderscore.test(firstCharB))
-    ) {
-      // e.g. `1` + `+`
-      // e.g. `1` + `==`
-      return false;
-    } else {
-      // e.g. `1` + `..`
-      // e.g. `1` + `and`
-      return true;
-    }
-  }
-  if (lastCharA == firstCharB && lastCharA == "-") {
-    // e.g. `1-` + `-2`
-    return true;
-  }
-  const secondLastCharA = a.slice(-2, -1);
-  if (
-    lastCharA == "." &&
-    secondLastCharA != "." &&
-    regexAlphaNumUnderscore.test(firstCharB)
-  ) {
-    // e.g. `1.` + `print`
-    return true;
-  }
+/**
+ * 隣り合う2つのトークンの間に区切りが要るか。`left`は直前のトークン全体、
+ * `right`は直後のトークンを渡す。
+ */
+function isNeedSeparator(left: string, right: string): boolean {
+  if (left === "" || right === "") return false;
+  const next = right.charAt(0);
+  // 数値の続きとして読まれる文字だけを離す。Lua 5.3は、指数・16進数字・小数点が
+  // 続く限り1つの数値として読むので、`1then`や`1or`には区切りが要らない。
+  // `0`の直後の`x`は、16進数の始まりになる。
+  if (left === "0" && /[xX]/.test(next)) return true;
+  if (/^\.?[0-9]/.test(left))
+    return (/^0[xX]/.test(left) ? /[0-9a-fA-F.pP]/ : /[0-9a-fA-F.]/).test(next);
+  if (/[A-Za-z0-9_]$/.test(left)) return /[A-Za-z0-9_]/.test(next);
+  // `a- -b`がコメントに、`a.. .5`や`a.. ...`が別の記号になるのを防ぐ。
+  if (left.endsWith("-")) return next === "-";
+  if (left.endsWith("..")) return next === ".";
   return false;
 }
 
@@ -638,7 +602,10 @@ export class MinifyFile {
     if (statement.type == "AssignmentStatement") {
       // left-hand side
       const variables = this.formatExpressionList(statement.variables);
-      const inits = this.formatExpressionList(statement.init);
+      const inits = this.formatExpressionList(
+        statement.init,
+        statement.variables.length,
+      );
 
       const result = this.sourceNodeHelper(
         statement,
@@ -659,7 +626,10 @@ export class MinifyFile {
       );
 
       if (statement.init.length) {
-        const inits = this.formatExpressionList(statement.init);
+        const inits = this.formatExpressionList(
+          statement.init,
+          statement.variables.length,
+        );
 
         addWithSeparator(result, "=");
         addWithSeparator(
@@ -830,8 +800,26 @@ export class MinifyFile {
     expression: Parser.Expression,
     argOptions?: ExpressionOptoions,
   ): SourceNode {
+    const verbatim = this.isStormworksPropertyCall(expression);
+    if (verbatim)
+      walkExpression(expression, {
+        onExpression: (part) => this.verbatimExpressions.add(part),
+      });
     const result = this.formatExpressionInner(expression, argOptions);
-    if (
+    if (verbatim) {
+      // A newline before every API call also separates calls within one expression
+      // and nested calls. Keep it in the SourceNode tree for maps and byte costs.
+      return this.sourceNodeHelper(undefined, ["\n", result]);
+    }
+    return result;
+  }
+
+  /** 元のソースと同じ表記で出す式。 */
+  private readonly verbatimExpressions = new WeakSet<Parser.Expression>();
+
+  /** Stormworks reads these calls from the source text, so their form is fixed. */
+  private isStormworksPropertyCall(expression: Parser.Expression): boolean {
+    return (
       this.mode.runtimeProfile === "stormworks" &&
       (expression.type === "CallExpression" ||
         expression.type === "TableCallExpression" ||
@@ -841,12 +829,7 @@ export class MinifyFile {
       expression.base.base.type === "Identifier" &&
       expression.base.base.name === "property" &&
       this.minifier.isGlobalReference(this.moduleName, expression.base.base)
-    ) {
-      // A newline before every API call also separates calls within one expression
-      // and nested calls. Keep it in the SourceNode tree for maps and byte costs.
-      return this.sourceNodeHelper(undefined, ["\n", result]);
-    }
-    return result;
+    );
   }
 
   private formatExpressionInner(
@@ -863,9 +846,15 @@ export class MinifyFile {
             JSON.stringify(fieldRename.name),
             fieldRename.originalName,
           )
-        : this.sourceNodeHelper(expression, expression.raw);
+        : this.sourceNodeHelper(
+            expression,
+            this.verbatimExpressions.has(expression)
+              ? expression.raw
+              : shortestString(expression),
+          );
+    } else if (expression.type == "NumericLiteral") {
+      return this.sourceNodeHelper(expression, shortestNumber(expression.raw));
     } else if (
-      expression.type == "NumericLiteral" ||
       expression.type == "BooleanLiteral" ||
       expression.type == "NilLiteral" ||
       expression.type == "VarargLiteral"
@@ -972,6 +961,17 @@ export class MinifyFile {
           return replacement;
         }
       }
+      const only =
+        expression.arguments.length === 1 ? expression.arguments[0] : undefined;
+      if (
+        (only?.type === "StringLiteral" ||
+          only?.type === "TableConstructorExpression") &&
+        !this.verbatimExpressions.has(expression)
+      )
+        return this.sourceNodeHelper(expression, [
+          this.formatBase(expression.base),
+          this.formatExpression(only),
+        ]);
       const args = this.formatExpressionList(expression.arguments);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
@@ -997,6 +997,15 @@ export class MinifyFile {
         this.formatExpression(expression.argument),
       ]);
     } else if (expression.type == "IndexExpression") {
+      const name = this.verbatimExpressions.has(expression)
+        ? undefined
+        : this.formatKeyAsName(expression.index);
+      if (name)
+        return this.sourceNodeHelper(expression, [
+          this.formatBase(expression.base),
+          ".",
+          name,
+        ]);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
         ...this.formatBracketedKey(expression.index),
@@ -1050,10 +1059,11 @@ export class MinifyFile {
             return this.sourceNodeHelper(
               field,
               [
-                this.sourceNodeHelper(
-                  undefined,
-                  this.formatBracketedKey(field.key),
-                ),
+                this.formatKeyAsName(field.key) ??
+                  this.sourceNodeHelper(
+                    undefined,
+                    this.formatBracketedKey(field.key),
+                  ),
                 "=",
                 this.formatExpression(field.value),
                 comma,
@@ -1104,6 +1114,22 @@ export class MinifyFile {
     }
   }
 
+  /** `t["name"]`と`{["name"]=}`を、`t.name`と`{name=}`で書けるときの名前。 */
+  private formatKeyAsName(key: Parser.Expression): SourceNode | undefined {
+    if (key.type !== "StringLiteral") return undefined;
+    const fieldRename = this.minifier.getFieldRename(key);
+    if (fieldRename)
+      return this.sourceNodeHelper(
+        key,
+        fieldRename.name,
+        fieldRename.originalName,
+      );
+    const name = identifierText(key);
+    return name !== undefined && !isKeyword(name)
+      ? this.sourceNodeHelper(key, name)
+      : undefined;
+  }
+
   /** `t[...]`と`{[...]=}`のキー。`[[`が長い文字列の開始と読まれるのを防ぐ。 */
   private formatBracketedKey(key: Parser.Expression): (string | SourceNode)[] {
     const formatted = this.formatExpression(key);
@@ -1115,9 +1141,11 @@ export class MinifyFile {
   /** 式の並びを、末尾にも`,`を付けた断片の列で返す。 */
   private formatExpressionList(
     expressions: readonly Parser.Expression[],
+    // 受け取る値の個数。これより後ろの値は捨てられる。
+    receivers = Infinity,
   ): (string | SourceNode)[] {
     return expressions.flatMap((expression, index) => [
-      index === expressions.length - 1
+      index === expressions.length - 1 && index + 1 < receivers
         ? this.formatLastExpression(expression)
         : this.formatExpression(expression),
       ",",

@@ -102,7 +102,7 @@ describe("unused-code removal integration", () => {
     });
     assert.match(
       code,
-      /local\nunusedModule,unusedResult=require\("dep"\),sideEffect\(\)/,
+      /local\nunusedModule,unusedResult=require"dep",sideEffect\(\)/,
     );
     assert.match(code, /local\nremovableName=1/);
     assert.match(code, /local\nretained,removable=produce\(\),2/);

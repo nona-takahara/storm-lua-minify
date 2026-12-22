@@ -54,7 +54,7 @@ describe("expression precedence in minified output", () => {
   });
 
   test("keeps concatenation parenthesized under higher-precedence operators", () => {
-    assert.match(minifyExpression("0.5 % (2 .. 16)"), /0\.5%\(2[ \n]\.\.16\)/);
+    assert.match(minifyExpression("0.5 % (2 .. 16)"), /\.5%\(2[ \n]\.\.16\)/);
     assert.match(minifyExpression("(1 .. 2) + 3"), /\(1[ \n]\.\.2\)\+3/);
     assert.match(minifyExpression("-(1 .. 2)"), /-\(1[ \n]\.\.2\)/);
     assert.match(minifyExpression("#(1 .. 2)"), /#\(1[ \n]\.\.2\)/);
