@@ -1542,16 +1542,17 @@ export class Minifier {
         ? collectRenameableGlobals(
             this.moduleResolve,
             new Set([
+              // Keep property call spelling for the Stormworks source-layout constraint.
+              ...(this.mode.runtimeProfile === "stormworks"
+                ? ["property"]
+                : []),
               ...(this.mode.neverRenameGlobals ?? []),
               ...this.annotationProtectedGlobals(),
             ]),
             this.mode.runtimeProfile,
           )
         : new Set(),
-      reservedGlobalNames: new Set([
-        ...RUNTIME_GLOBALS,
-        ...(this.mode.neverRenameGlobals ?? []),
-      ]),
+      reservedGlobalNames: new Set([...(this.mode.neverRenameGlobals ?? [])]),
     });
   }
 

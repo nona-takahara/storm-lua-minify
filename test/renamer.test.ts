@@ -165,9 +165,11 @@ describe("self", () => {
   });
 
   test("is renamed when written as an ordinary parameter", () => {
-    expect(rename("function onTick(self)return self end")).toBe(
-      "function onTick(g)return g end",
-    );
+    expect(
+      rename("function onTick(self)return self end", {
+        neverRenameGlobals: new Set(["onTick"]),
+      }),
+    ).toBe("function onTick(g)return g end");
   });
 
   test("keeps its field renames", () => {
