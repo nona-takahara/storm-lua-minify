@@ -31,6 +31,25 @@ describe("randomly generated programs", () => {
   );
 });
 
+describe("function bodies placed at a statement call", () => {
+  test.each([
+    [
+      "without parameters",
+      "local function f() return trace(1)+2 end f() out(3)",
+    ],
+    [
+      "with parameters",
+      "local function f(a) return trace(a)+2 end f(1) out(3)",
+    ],
+    ["returning a call", "local function f(a) return trace(a) end f(1) out(3)"],
+  ])("stay valid Lua %s", (label, source) => {
+    const { code } = minifyTemporaryLuaSource(source, {
+      runtimeProfile: "stormworks",
+    });
+    expect(findDifferences([{ label, source, output: code }])).toEqual([]);
+  });
+});
+
 describe("punctuation required by the Lua grammar", () => {
   const prelude = `
 local function pair() return 1,2 end

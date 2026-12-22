@@ -1,5 +1,5 @@
 import Parser from "luaparse";
-import { CallGraphAnalysis, Callable } from "./callGraph";
+import { CallGraphAnalysis, CallSite, Callable } from "./callGraph";
 import { walkExpression, walkStatement } from "./astWalk";
 import { InterproceduralAnalysis } from "./interproceduralAnalysis";
 import { ResolveResult, Scope, Symbol } from "./resolver";
@@ -229,6 +229,20 @@ function onlyParametersOrGlobals(
   return safe;
 }
 
+/** 計算式だけの文はLuaに書けないため、文として呼ぶ場所へは呼び出し式しか置けない。 */
+function canStandAtCallSite(
+  expression: Parser.Expression,
+  site: CallSite,
+): boolean {
+  return (
+    site.owner.type !== "CallStatement" ||
+    site.owner.expression !== site.call ||
+    expression.type === "CallExpression" ||
+    expression.type === "TableCallExpression" ||
+    expression.type === "StringCallExpression"
+  );
+}
+
 /**
  * Inline the first deliberately narrow class whose binding proof is complete:
  * a zero-argument, single-use local function returning one closed expression.
@@ -270,7 +284,7 @@ export function inlineClosedSingleUseFunctions(
         candidate.call.arguments.length === 0 &&
         candidate.call.base === symbol.references[0],
     );
-    if (!site) return;
+    if (!site || !canStandAtCallSite(expression, site)) return;
 
     // structuredClone retains loc/range on every copied node, so the inlined
     // expression maps to the function body/return origin rather than call-site text.
@@ -317,7 +331,12 @@ export function inlineLiteralArgumentFunctions(
         candidate.call.arguments.length <= declaration.parameters.length &&
         candidate.call.base === symbol.references[0],
     );
-    if (!site || site.call.type !== "CallExpression") return;
+    if (
+      !site ||
+      site.call.type !== "CallExpression" ||
+      !canStandAtCallSite(returned.arguments[0], site)
+    )
+      return;
 
     const replacements = new Map<string, PrimitiveLiteral>();
     for (let index = 0; index < declaration.parameters.length; index++) {
