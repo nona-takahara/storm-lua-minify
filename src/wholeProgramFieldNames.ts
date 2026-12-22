@@ -2,6 +2,7 @@ import Parser from "luaparse";
 import { walkBlockDeep, walkExpression, walkStatement } from "./astWalk";
 import { Callable } from "./callGraph";
 import { generateCandidate, isAvailable } from "./renamer";
+import { EXTERNAL_GLOBALS, STANDARD_GLOBALS } from "./runtimeGlobals";
 import { Symbol } from "./resolver";
 import { SourceMetadata } from "./sourceMetadata";
 import { WholeProgramObjectAnalysis } from "./wholeProgramObjects";
@@ -22,57 +23,6 @@ import {
  */
 
 const IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** Globals whose values are produced or consumed by the host rather than by the program. */
-const EXTERNAL_GLOBALS = new Set([
-  "_ENV",
-  "_G",
-  "debug",
-  "g_savedata",
-  // Stormworks addon API
-  "async",
-  "input",
-  "map",
-  "matrix",
-  "output",
-  "property",
-  "screen",
-  "server",
-]);
-
-/** Lua standard globals. Their results are scalars or values the program already owns. */
-const STANDARD_GLOBALS = new Set([
-  "_VERSION",
-  "assert",
-  "collectgarbage",
-  "coroutine",
-  "dofile",
-  "error",
-  "getmetatable",
-  "ipairs",
-  "load",
-  "loadfile",
-  "math",
-  "next",
-  "os",
-  "pairs",
-  "pcall",
-  "print",
-  "rawequal",
-  "rawget",
-  "rawlen",
-  "rawset",
-  "require",
-  "select",
-  "setmetatable",
-  "string",
-  "table",
-  "tonumber",
-  "tostring",
-  "type",
-  "utf8",
-  "xpcall",
-]);
 
 /** Standard library tables. A name read from one of them keeps its spelling program-wide. */
 const LIBRARY_ROOTS = new Set([

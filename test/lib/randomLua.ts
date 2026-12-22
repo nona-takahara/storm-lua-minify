@@ -15,7 +15,14 @@ interface FunctionType {
 type Binding =
   | { readonly kind: "value"; readonly type: ValueType; readonly fixed?: true }
   | { readonly kind: "function"; readonly signature: FunctionType }
-  | { readonly kind: "table"; readonly fields: Map<string, ValueType> };
+  | {
+      readonly kind: "table";
+      readonly fields: Map<string, ValueType>;
+      readonly methods: Map<string, FunctionType>;
+    };
+
+/** モジュール間で共有するグローバル。ローカルと重ならない名前にする。 */
+const GLOBAL_NAMES = ["shared", "g", "h", "gg", "state", "aa", "progress"];
 
 const NAMES = [
   "alpha",
@@ -40,13 +47,55 @@ class Generator {
   private loopDepth = 0;
   private serial = 0;
 
-  constructor(seed: number, size: number) {
+  constructor(
+    seed: number,
+    size: number,
+    private readonly globals?: Map<string, Binding>,
+  ) {
     this.state = (seed * 2654435761 + 12345) >>> 0;
     this.statementBudget = size;
+    if (globals) this.scopes.unshift(globals);
   }
 
   generate(): string {
     return this.block(0, 8, []) + "\nout('done')\n";
+  }
+
+  /** グローバルを定義し、表を1つ返すモジュール。 */
+  generateModule(): { source: string; result: Binding } {
+    const globals = Array.from({ length: 2 }, () => this.globalDefinition());
+    const body = this.block(0, 5, []);
+    const type = this.pick(VALUE_TYPES);
+    return {
+      source: `${globals.join("\n")}\n${body}\nreturn {value=${this.expression(type)}}\n`,
+      result: {
+        kind: "table",
+        fields: new Map([["value", type]]),
+        methods: new Map(),
+      },
+    };
+  }
+  declareTopLevel(name: string, binding: Binding): void {
+    this.declare(name, binding);
+  }
+  private globalDefinition(): string {
+    const name = GLOBAL_NAMES.find(
+      (candidate) => !this.globals?.has(candidate),
+    );
+    if (name === undefined || !this.globals) return "";
+    if (this.chance(0.5)) {
+      const type = this.pick(VALUE_TYPES);
+      const source = `${name}=${this.expression(type)}`;
+      this.globals.set(name, { kind: "value", type });
+      return source;
+    }
+    const signature = this.signature();
+    const parameters = this.parameterNames(signature.parameters.length);
+    const body = this.withScope(() =>
+      this.functionBody(signature, parameters, 0),
+    );
+    this.globals.set(name, { kind: "function", signature });
+    return `function ${name}(${parameters.join(",")})\n${body}\nend`;
   }
 
   private random(): number {
@@ -323,8 +372,30 @@ class Generator {
           )
           .join(",");
         const name = this.newName();
-        this.declare(name, { kind: "table", fields });
+        this.declare(name, { kind: "table", fields, methods: new Map() });
         return `local ${name}={${source}}`;
+      }
+      const local = [...this.scopes[this.scopes.length - 1]].flatMap(
+        ([name, binding]) =>
+          binding.kind === "table" && binding.fields.size > 0
+            ? [[name, binding] as const]
+            : [],
+      );
+      if (local.length > 0 && this.chance(0.5)) {
+        const [name, { fields, methods }] = this.pick(local);
+        const method = `method${String(this.serial++)}`;
+        const signature = this.signature();
+        const parameters = this.parameterNames(signature.parameters.length);
+        const body = this.withScope(() => {
+          this.declare("self", {
+            kind: "table",
+            fields,
+            methods: new Map(methods),
+          });
+          return this.functionBody(signature, parameters, depth);
+        });
+        methods.set(method, signature);
+        return `function ${name}:${method}(${parameters.join(",")})\n${body}\nend`;
       }
       const [name, { fields }] = this.pick(tables);
       const [field, type] = this.pick([...fields]);
@@ -336,14 +407,26 @@ class Generator {
       const name = this.newName();
       // 再帰は停止を保証できないため、本体からは自分自身を参照させない。
       const body = this.withScope(() => {
-        this.declare(name, { kind: "table", fields: new Map() });
+        this.declare(name, {
+          kind: "table",
+          fields: new Map(),
+          methods: new Map(),
+        });
         return this.functionBody(signature, names, depth);
       });
       this.declare(name, { kind: "function", signature });
       return `local function ${name}(${names.join(",")})\n${body}\nend`;
     }
     if (choice < 76) {
-      const functions = this.find("function");
+      const functions: (readonly [string, { signature: FunctionType }])[] = [
+        ...this.find("function"),
+        ...this.find("table").flatMap(([name, { methods }]) =>
+          [...methods].map(
+            ([method, signature]) =>
+              [`${name}:${method}`, { signature }] as const,
+          ),
+        ),
+      ];
       if (functions.length === 0) return this.observe();
       const [name, { signature }] = this.pick(functions);
       return this.chance(0.5)
@@ -395,4 +478,37 @@ class Generator {
 
 export function randomLuaProgram(seed: number, size = 40): string {
   return new Generator(seed, size).generate();
+}
+
+export interface RandomLuaProject {
+  readonly files: Readonly<Record<string, string>>;
+  /** 各モジュールの中身を`require`の位置に置いた、同じ動作の1つのプログラム。 */
+  readonly combined: string;
+}
+
+/** 複数のファイルがグローバルと戻り値を通して関わるプロジェクトを作る。 */
+export function randomLuaProject(seed: number, size = 15): RandomLuaProject {
+  const globals = new Map<string, Binding>();
+  const modules = ["one", "two", "three"].map((name, index) => ({
+    name,
+    ...new Generator(seed * 4 + index, size, globals).generateModule(),
+  }));
+  const main = new Generator(seed * 4 + 3, size, globals);
+  modules.forEach(({ name, result }) => {
+    main.declareTopLevel(name, result);
+  });
+  const rest = main.generate();
+  const load = (value: (module: { name: string; source: string }) => string) =>
+    modules
+      .map((module) => `local ${module.name}=${value(module)}\n`)
+      .join("") + rest;
+  return {
+    files: {
+      "main.lua": load(({ name }) => `require("${name}")`),
+      ...Object.fromEntries(
+        modules.map(({ name, source }) => [`${name}.lua`, source]),
+      ),
+    },
+    combined: load(({ source }) => `(function()\n${source}end)()`),
+  };
 }

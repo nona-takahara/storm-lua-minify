@@ -1,34 +1,14 @@
-// Renameパス（#20）: Resolveパス（#19）が構築したシンボルテーブルをもとに、
-// シンボル単位で短縮識別子を割り当てる。printer（ast2lua.ts）は出力時の
-// その場リネームを行わず、このパスが決めた名前を参照するだけになる。
+// 名前の割り当て: 全モジュールのlocal・引数・label・内部グローバルに、短い名前を
+// 一度に割り当てる。printer（ast2lua.ts）は、ここで決めた名前を参照するだけになる。
 //
-// CFG livenessから干渉グラフを作り、同時に生きないlocalへ同じ色を割り当てる。
-// resolverのscope関係による字句衝突辺と、割当名による再Resolve検証を併用し、
-// shadowingやcaptureで参照先が変わらないことを保証する。
-//
-// 予約語・"self"・呼び出し側が指定する予約名（グローバル参照やStormworks APIなど）
-// は、どのシンボルにも割り当てられない。
+// 名前を重ねてよいかは、Luaの字句規則だけで決まる。ある変数Aを参照する場所で、Aより
+// 後に宣言された変数Bが見えているなら、AとBに同じ名前を付けられない。Bに隠されて、
+// 参照がBを指してしまうためである。逆に、そのような参照が1つも無ければ、Aがまだ
+// 生きていても、BがAより内側にあっても、同じ名前でよい。
 import Parser from "luaparse";
-import { Scope, Symbol, ResolveResult, resolveScopes } from "./resolver";
 import { IDENTIFIER_PARTS, isKeyword } from "./ast2lua";
-import { analyzeControlFlow } from "./controlFlow";
-import { analyzeOptimizerFacts, OptimizerFacts } from "./optimizerFacts";
-import {
-  analyzeSymbolLiveness,
-  SymbolLivenessAnalysis,
-} from "./symbolLiveness";
-
-export interface RenameResult {
-  // identifierがResolveパスで解決済みのローカルシンボルに対応する場合、
-  // 割り当てられた短縮名を返す。グローバル参照やフィールド名など対応する
-  // シンボルが無い場合はundefinedを返す（呼び出し側は元の名前を使う）。
-  nameOf(identifier: Parser.Identifier): string | undefined;
-  // このモジュールが実際に割り当てた短縮名の集合。requireの展開先が
-  // 呼び出し元と同じLuaスコープに直接展開される場合（dofile等、関数で
-  // 包まれない展開）があるため、他モジュールの割当と衝突しないよう
-  // 呼び出し側（Minifier）はこれを後続モジュールの予約名に積み増す。
-  readonly usedNames: ReadonlySet<string>;
-}
+import { LinkedProgram, ProgramVisitor, walkProgram } from "./programWalk";
+import { Symbol } from "./resolver";
 
 export function isAvailable(
   id: string,
@@ -52,502 +32,419 @@ export function generateCandidate(counter: number): string {
   return id;
 }
 
-export interface RenameOptions {
-  /** Keep local, parameter, and label spellings while still applying global renames. */
-  readonly renameLocals?: boolean;
-  /** Allow same-scope lifetime reuse when local lifetime is not observable. */
-  readonly allowLocalNameReuse?: boolean;
-  /** Reuse the exact optimizer generation already built by the scheduler. */
-  readonly analysis?: {
-    readonly facts: OptimizerFacts;
-    readonly liveness: SymbolLivenessAnalysis;
-  };
+export interface NameAssignmentOptions {
+  /** falseなら、local・引数・labelの名前を変えない。 */
+  readonly renameLocals: boolean;
+  /**
+   * falseなら、同時に有効なlocalへ同じ名前を付けない。`debug.getlocal`などで
+   * 名前を観測できる実行環境で使う。
+   */
+  readonly allowLocalNameReuse: boolean;
+  /** 名前を変えないlocal。 */
+  readonly keepNames: ReadonlySet<Symbol>;
+  /** 名前を変えてよいグローバル。 */
+  readonly renameableGlobals: ReadonlySet<string>;
+  /** グローバルの新しい名前に使えない名前。 */
+  readonly reservedGlobalNames: ReadonlySet<string>;
 }
 
-export function assignRenames(
-  chunk: Parser.Chunk,
-  resolveResult: ResolveResult,
-  reserved: ReadonlySet<string>,
-  // #8a: プログラム全体を横断して決定されたグローバル識別子の短縮名。
-  // 全モジュールに対して同じマップを渡すことで、モジュールをまたいで
-  // 共有される1つのランタイム束縛に一貫した短縮名を割り当てられる。
-  globalRenames?: ReadonlyMap<string, string>,
-  keepNames: ReadonlySet<Symbol> = new Set(),
-  options: RenameOptions = {},
-): RenameResult {
-  const unavailableNames = new Set(reserved);
-  keepNames.forEach((symbol) => unavailableNames.add(symbol.name));
-  const variables =
-    options.renameLocals === false
-      ? []
-      : resolveResult.symbols.filter(
-          (symbol) =>
-            symbol.kind !== "label" &&
-            !symbol.implicit &&
-            !keepNames.has(symbol),
-        );
-  const variableGraph = buildVariableInterference(
-    chunk,
-    resolveResult,
-    variables,
-    options.allowLocalNameReuse === true,
-    options.analysis,
-  );
-  const variableColors = colorGraph(variableGraph);
-  const variableNames = assignColorNames(variableColors, unavailableNames);
+export interface NameAssignment {
+  /** 新しい名前。変えない場合や、変数ではない識別子の場合は`undefined`。 */
+  nameOf(identifier: Parser.Identifier): string | undefined;
+  /**
+   * `function t:f()`の`self`に短い名前を付けたとき、その名前。この関数は
+   * `function t.f(<名前>)`の形で出力する。
+   */
+  explicitSelfOf(fn: Parser.FunctionDeclaration): string | undefined;
+  readonly globalNames: ReadonlyMap<string, string>;
+}
 
-  // Labels have a separate Lua namespace. Color them independently so a label
-  // and a local may share a short spelling, while usedNames still reserves the
-  // spelling against labels from subsequently spliced modules.
-  const labels =
-    options.renameLocals === false
-      ? []
-      : resolveResult.symbols.filter(
-          (symbol) =>
-            symbol.kind === "label" &&
-            symbol.name !== "self" &&
-            !keepNames.has(symbol),
-        );
-  const labelNames = assignColorNames(
-    colorGraph(buildLexicalGraph(labels, false)),
-    unavailableNames,
-  );
-  const nameOfSymbol = new Map([...variableNames, ...labelNames]);
-  validateBindings(chunk, resolveResult, nameOfSymbol, globalRenames);
-  const usedNames = new Set(nameOfSymbol.values());
+/** 名前を付ける対象1つ。グローバルとlabelも同じ形で扱う。 */
+interface Binding {
+  readonly id: number;
+  readonly originalName: string;
+  readonly kind: "local" | "label" | "global";
+  /** 出力に現れる回数。 */
+  occurrences: number;
+  renameable: boolean;
+  /** 同じ名前を付けられない相手。 */
+  readonly conflicts: Set<Binding>;
+  name: string;
+}
 
+export function assignNames(
+  program: LinkedProgram,
+  options: NameAssignmentOptions,
+): NameAssignment {
+  const bindings: Binding[] = [];
+  const byKey = new Map<Symbol | string, Binding>();
+  const byOrigin = new Map<
+    Parser.Identifier | Parser.FunctionDeclaration,
+    Binding
+  >();
+
+  const bindingOf = (key: Symbol | string): Binding => {
+    const existing = byKey.get(key);
+    if (existing) return existing;
+    const isGlobal = typeof key === "string";
+    const originalName = isGlobal ? key : key.name;
+    const binding: Binding = {
+      id: bindings.length,
+      originalName,
+      kind: isGlobal ? "global" : key.kind === "label" ? "label" : "local",
+      occurrences: 0,
+      renameable: isGlobal
+        ? options.renameableGlobals.has(key)
+        : options.renameLocals &&
+          !options.keepNames.has(key) &&
+          originalName !== "_ENV",
+      conflicts: new Set(),
+      name: originalName,
+    };
+    bindings.push(binding);
+    byKey.set(key, binding);
+    return binding;
+  };
+
+  walkProgram(
+    program,
+    conflictCollector(bindingOf, byOrigin, options.allowLocalNameReuse),
+  );
+  // グローバルは全体で1つの名前空間を共有する。
+  const globals = bindings.filter(({ kind }) => kind === "global");
+  globals.forEach((left) => {
+    if (!left.renameable) return;
+    globals.forEach((right) => {
+      addConflict(left, right);
+    });
+  });
+
+  chooseNames(bindings, options.reservedGlobalNames);
+  // `self`は、書く回数が減る分だけ得をするとは限らない。引数に加える分を差し引く。
+  byKey.forEach((binding, key) => {
+    if (typeof key === "string" || !key.implicit) return;
+    const saved = (key.name.length - binding.name.length) * binding.occurrences;
+    // 引数がほかにある場合の`,`まで含めた、いちばん不利な見積もり。
+    if (saved <= binding.name.length + 1) {
+      binding.renameable = false;
+      binding.name = binding.originalName;
+    }
+  });
+  verifyNames(program, bindingOf);
+
+  const newNameOf = (
+    origin: Parser.Identifier | Parser.FunctionDeclaration,
+  ) => {
+    const binding = byOrigin.get(origin);
+    return binding?.renameable ? binding.name : undefined;
+  };
   return {
-    nameOf: (identifier) => {
-      // メソッド定義の暗黙のselfパラメータは慣習的な名前のため常に維持する
-      // （呼び出し側から見える名前ではないため短縮しても安全ではあるが、
-      // 可読性のために元の名前のままにする）。
-      if (identifier.name === "self") {
-        return undefined;
-      }
-      const symbol = resolveResult.symbolOf(identifier);
-      if (symbol) {
-        return nameOfSymbol.get(symbol);
-      }
-      // フィールド名（`.foo`）はここに来るが、これらはisGlobalReferenceが
-      // falseになるため名前文字列がたまたま一致しても誤ってリネームしない。
-      if (globalRenames && resolveResult.isGlobalReference(identifier)) {
-        return globalRenames.get(identifier.name);
-      }
-      return undefined;
-    },
-    usedNames,
+    nameOf: newNameOf,
+    explicitSelfOf: newNameOf,
+    globalNames: new Map(
+      globals
+        .filter(({ renameable }) => renameable)
+        .map(({ originalName, name }) => [originalName, name]),
+    ),
   };
 }
 
-type InterferenceGraph = ReadonlyMap<Symbol, ReadonlySet<Symbol>>;
+/** 見えている変数を、宣言された順に積んだもの。 */
+class VisibleBindings {
+  private readonly stack: Binding[] = [];
+  private readonly scopeStarts: number[] = [];
 
-/** Internal graph boundary, also used to compare construction strategies. */
-export function buildVariableInterference(
-  chunk: Parser.Chunk,
-  resolved: ResolveResult,
-  symbols: readonly Symbol[],
+  enterScope(): void {
+    this.scopeStarts.push(this.stack.length);
+  }
+
+  exitScope(): readonly Binding[] {
+    return this.stack.splice(this.scopeStarts.pop() ?? 0);
+  }
+
+  push(binding: Binding): void {
+    this.stack.push(binding);
+  }
+
+  /** `binding`より後に宣言された変数。グローバルなら、見えている変数すべて。 */
+  *declaredAfter(binding: Binding): Iterable<Binding> {
+    for (let index = this.stack.length - 1; index >= 0; index--) {
+      if (this.stack[index] === binding) return;
+      yield this.stack[index];
+    }
+  }
+}
+
+function addConflict(left: Binding, right: Binding): void {
+  if (left === right) return;
+  left.conflicts.add(right);
+  right.conflicts.add(left);
+}
+
+function conflictCollector(
+  bindingOf: (key: Symbol | string) => Binding,
+  byOrigin: Map<Parser.Identifier | Parser.FunctionDeclaration, Binding>,
   allowLocalNameReuse: boolean,
-  analysis: RenameOptions["analysis"],
-  strategy: LiveInterferenceStrategy = "auto",
-): InterferenceGraph {
-  const graph = mutableGraph(symbols);
-  const facts = analysis?.facts ?? analyzeOptimizerFacts(chunk, resolved);
-  const liveness =
-    analysis?.liveness ??
-    analyzeSymbolLiveness(analyzeControlFlow(chunk, resolved), facts);
-  if (facts.generation !== liveness.controlFlow.version)
-    throw new Error("Identifier coloring requires one AST generation");
-
-  addLiveInterference(graph, liveness, strategy);
-  liveness.controlFlow.nodes.forEach((node) => {
-    liveness.defs(node).forEach((definition) => {
-      liveness.liveOut(node).forEach((live) => {
-        addEdge(graph, definition, live);
+): ProgramVisitor {
+  const visible = new VisibleBindings();
+  // 宣言が増えるか減るまでは、同じ変数を何度参照しても新しい衝突は生まれない。
+  let generation = 0;
+  const checkedAt = new Map<Binding, number>();
+  const labelsOfFunction: Binding[][] = [];
+  const functionScopes: boolean[] = [];
+  return {
+    enterScope: (isFunction) => {
+      generation++;
+      visible.enterScope();
+      functionScopes.push(isFunction);
+      if (isFunction) labelsOfFunction.push([]);
+    },
+    exitScope: () => {
+      generation++;
+      visible.exitScope();
+      if (functionScopes.pop()) labelsOfFunction.pop();
+    },
+    declare: (symbol, origin) => {
+      generation++;
+      const binding = bindingOf(symbol);
+      byOrigin.set(origin, binding);
+      if (origin.type === "Identifier") binding.occurrences++;
+      if (!allowLocalNameReuse)
+        for (const other of visible.declaredAfter(binding))
+          addConflict(binding, other);
+      visible.push(binding);
+    },
+    reference: (key, identifier) => {
+      const binding = bindingOf(key);
+      byOrigin.set(identifier, binding);
+      binding.occurrences++;
+      if (checkedAt.get(binding) === generation) return;
+      checkedAt.set(binding, generation);
+      for (const other of visible.declaredAfter(binding))
+        addConflict(binding, other);
+    },
+    // labelは変数とは別の名前空間を持つ。1つの関数の中では重ねない。
+    label: (symbol, identifier) => {
+      const binding = bindingOf(symbol);
+      byOrigin.set(identifier, binding);
+      binding.occurrences++;
+      const labels = labelsOfFunction.at(-1);
+      labels?.forEach((other) => {
+        addConflict(binding, other);
       });
-    });
-  });
-
-  // Parameters, generic-for variables, and multi-local declarations bind as a
-  // group. Giving two members one spelling would make only the last binding
-  // addressable after reparsing even if one member happens to be unused.
-  const declarationsByOwner = new Map<Parser.Statement, Symbol[]>();
-  symbols.forEach((symbol) => {
-    const declaration = facts
-      .operationsOfSymbol(symbol)
-      .find(
-        (operation) =>
-          operation.kind === "declare" &&
-          operation.origin === symbol.declaration,
-      );
-    if (!declaration) return;
-    const group = declarationsByOwner.get(declaration.owner) ?? [];
-    group.push(symbol);
-    declarationsByOwner.set(declaration.owner, group);
-  });
-  declarationsByOwner.forEach((group) => {
-    addClique(graph, group);
-  });
-
-  // A captured binding can be shadowed inside the closure by any same-scope
-  // declaration whose emitted spelling matches it (notably `local function`).
-  // Extending this lexical interference across the whole declaring scope is
-  // conservative, deterministic, and leaves ordinary non-captured locals free
-  // to reuse names according to liveness.
-  symbols.forEach((symbol) => {
-    const captured = facts
-      .operationsOfSymbol(symbol)
-      .some(
-        (operation) =>
-          "location" in operation && operation.location.kind === "upvalue",
-      );
-    if (!captured) return;
-    symbols.forEach((other) => {
-      if (other.scope === symbol.scope) addEdge(graph, symbol, other);
-    });
-  });
-
-  // Liveness alone does not model Lua's lexical shadowing. An earlier local
-  // may be dead at a later declaration and then be assigned again; if both
-  // declarations receive one spelling, the later declaration captures that
-  // assignment and every following reference. Preserve reuse when all uses of
-  // the earlier binding precede the later declaration, but add an edge when
-  // any use follows it.
-  const declarationOrder = new Map(
-    symbols.map((symbol) => [
-      symbol,
-      requireResolutionOrder(resolved, symbol.declaration),
-    ]),
-  );
-  const lastReferenceOrder = new Map(
-    symbols.map((symbol) => [
-      symbol,
-      symbol.references.reduce(
-        (last, reference) =>
-          Math.max(last, requireResolutionOrder(resolved, reference)),
-        -1,
-      ),
-    ]),
-  );
-  for (let left = 0; left < symbols.length; left++) {
-    for (let right = left + 1; right < symbols.length; right++) {
-      const first = symbols[left];
-      const last = symbols[right];
-      if (first.scope !== last.scope) continue;
-      const firstDeclarationOrder = declarationOrder.get(first) ?? -1;
-      const lastDeclarationOrder = declarationOrder.get(last) ?? -1;
-      const [earlier, laterDeclarationOrder] =
-        firstDeclarationOrder < lastDeclarationOrder
-          ? [first, lastDeclarationOrder]
-          : [last, firstDeclarationOrder];
-      if ((lastReferenceOrder.get(earlier) ?? -1) > laterDeclarationOrder)
-        addEdge(graph, first, last);
-    }
-  }
-
-  addLexicalEdges(graph, symbols, allowLocalNameReuse);
-  return graph;
+      labels?.push(binding);
+    },
+  };
 }
 
-export type LiveInterferenceStrategy = "auto" | "clique" | "bitset";
-
-/** Choose by estimated work, never by elapsed time or an exploration limit. */
-export function selectLiveInterferenceStrategy(
-  graph: InterferenceGraph,
-  liveness: SymbolLivenessAnalysis,
-): Exclude<LiveInterferenceStrategy, "auto"> {
-  // Small graphs do not repay indexing and allocating per-symbol bitsets.
-  const symbolCount = graph.size;
-  if (symbolCount < 32) return "clique";
-  let cliquePairs = 0;
-  let memberships = 0;
-  for (const node of liveness.controlFlow.nodes) {
-    for (const live of [liveness.liveIn(node), liveness.liveOut(node)]) {
-      let present = 0;
-      live.forEach((symbol) => {
-        if (graph.has(symbol)) present++;
-      });
-      memberships += present;
-      cliquePairs += (present * (present - 1)) / 2;
-    }
-  }
-  const words = Math.ceil((2 * liveness.controlFlow.nodes.length) / 32);
-  const bitsetWork =
-    memberships + (symbolCount * (symbolCount - 1) * words) / 2;
-  // Conservative margin for allocation/indexing costs on sparse inputs. This
-  // estimates all word comparisons, though intersecting pairs stop earlier.
-  return cliquePairs > 4 * bitsetWork ? "bitset" : "clique";
-}
-
-/** Internal live-point edge builder, before declaration and lexical edges. */
-export function addLiveInterference(
-  graph: Map<Symbol, Set<Symbol>>,
-  liveness: SymbolLivenessAnalysis,
-  strategy: LiveInterferenceStrategy,
+/**
+ * 合計がいちばん短くなるように名前を選ぶ。新しい名前が元より短くならないグローバルは、
+ * 元の名前に戻してから選び直す。
+ */
+function chooseNames(
+  bindings: readonly Binding[],
+  reservedGlobalNames: ReadonlySet<string>,
 ): void {
-  const selected =
-    strategy === "auto"
-      ? selectLiveInterferenceStrategy(graph, liveness)
-      : strategy;
-  if (selected === "clique") {
-    liveness.controlFlow.nodes.forEach((node) => {
-      addClique(graph, liveness.liveIn(node));
-      addClique(graph, liveness.liveOut(node));
+  for (;;) {
+    const candidates = [colorBySaturation, colorByOccurrences].map((color) => {
+      const names = color(
+        bindings.filter(({ renameable }) => renameable),
+        reservedGlobalNames,
+      );
+      let bytes = 0;
+      names.forEach((name, binding) => {
+        bytes += name.length * binding.occurrences;
+      });
+      return { names, bytes };
+    });
+    const { names } = candidates.reduce((best, candidate) =>
+      candidate.bytes < best.bytes ? candidate : best,
+    );
+    const notShorter = [...names].filter(
+      ([{ kind, originalName }, name]) =>
+        kind === "global" &&
+        name.length >= originalName.length &&
+        !reservedGlobalNames.has(originalName),
+    );
+    if (notShorter.length > 0) {
+      notShorter.forEach(([binding]) => {
+        binding.renameable = false;
+      });
+      continue;
+    }
+    names.forEach((name, binding) => {
+      binding.name = name;
     });
     return;
   }
+}
 
-  const symbols = [...graph.keys()];
-  const words = Math.ceil((2 * liveness.controlFlow.nodes.length) / 32);
-  const points = symbols.map(() => new Uint32Array(words));
-  const pointsBySymbol = new Map(
-    symbols.map((symbol, index) => [symbol, points[index]]),
-  );
-  let point = 0;
-  for (const node of liveness.controlFlow.nodes) {
-    // In and out are distinct points: a definition can kill an input binding
-    // without making it coexist with an output binding.
-    for (const live of [liveness.liveIn(node), liveness.liveOut(node)]) {
-      const word = Math.floor(point / 32);
-      const bit = 1 << (point % 32);
-      live.forEach((symbol) => {
-        const points = pointsBySymbol.get(symbol);
-        if (points) points[word] |= bit;
+type Coloring = (
+  bindings: readonly Binding[],
+  reservedGlobalNames: ReadonlySet<string>,
+) => Map<Binding, string>;
+
+function firstFreeName(
+  binding: Binding,
+  used: ReadonlySet<string>,
+  reservedGlobalNames: ReadonlySet<string>,
+): string {
+  for (let counter = 0; ; counter++) {
+    const candidate = generateCandidate(counter);
+    if (
+      isAvailable(candidate, used) &&
+      (binding.kind !== "global" || !reservedGlobalNames.has(candidate))
+    )
+      return candidate;
+  }
+}
+
+function namesOfFixedConflicts(binding: Binding): Set<string> {
+  const names = new Set<string>();
+  binding.conflicts.forEach((other) => {
+    if (!other.renameable) names.add(other.originalName);
+  });
+  return names;
+}
+
+/** 多く現れるものから順に、空いているいちばん短い名前を選ぶ。 */
+const colorByOccurrences: Coloring = (bindings, reservedGlobalNames) => {
+  const names = new Map<Binding, string>();
+  [...bindings]
+    .sort((a, b) => b.occurrences - a.occurrences || a.id - b.id)
+    .forEach((binding) => {
+      const used = namesOfFixedConflicts(binding);
+      binding.conflicts.forEach((other) => {
+        const name = names.get(other);
+        if (name !== undefined) used.add(name);
       });
-      point++;
-    }
-  }
-  for (let left = 0; left < symbols.length; left++) {
-    const leftPoints = points[left];
-    for (let right = left + 1; right < symbols.length; right++) {
-      const rightPoints = points[right];
-      for (let word = 0; word < words; word++) {
-        if ((leftPoints[word] & rightPoints[word]) !== 0) {
-          addEdge(graph, symbols[left], symbols[right]);
-          break;
-        }
-      }
-    }
-  }
-}
-
-function requireResolutionOrder(
-  resolved: ResolveResult,
-  identifier: Parser.Identifier,
-): number {
-  const order = resolved.resolutionOrderOf(identifier);
-  if (order === undefined)
-    throw new Error("Resolved identifier has no resolution order");
-  return order;
-}
-
-function buildLexicalGraph(
-  symbols: readonly Symbol[],
-  allowSameScopeReuse: boolean,
-): InterferenceGraph {
-  const graph = mutableGraph(symbols);
-  addLexicalEdges(graph, symbols, allowSameScopeReuse);
-  return graph;
-}
-
-function mutableGraph(symbols: readonly Symbol[]): Map<Symbol, Set<Symbol>> {
-  return new Map(symbols.map((symbol) => [symbol, new Set<Symbol>()]));
-}
-
-function addLexicalEdges(
-  graph: Map<Symbol, Set<Symbol>>,
-  symbols: readonly Symbol[],
-  allowSameScopeReuse: boolean,
-): void {
-  for (let left = 0; left < symbols.length; left++) {
-    for (let right = left + 1; right < symbols.length; right++) {
-      const first = symbols[left];
-      const last = symbols[right];
-      if (
-        isAncestor(first.scope, last.scope) ||
-        isAncestor(last.scope, first.scope) ||
-        (!allowSameScopeReuse && first.scope === last.scope)
-      )
-        addEdge(graph, first, last);
-    }
-  }
-}
-
-function isAncestor(ancestor: Scope, descendant: Scope): boolean {
-  if (ancestor === descendant) return false;
-  for (let current = descendant.parent; current; current = current.parent)
-    if (current === ancestor) return true;
-  return false;
-}
-
-function addClique(
-  graph: Map<Symbol, Set<Symbol>>,
-  symbols: ReadonlySet<Symbol> | readonly Symbol[],
-): void {
-  const present = [...symbols].filter((symbol) => graph.has(symbol));
-  for (let left = 0; left < present.length; left++)
-    for (let right = left + 1; right < present.length; right++)
-      addEdge(graph, present[left], present[right]);
-}
-
-function addEdge(
-  graph: Map<Symbol, Set<Symbol>>,
-  first: Symbol,
-  last: Symbol,
-): void {
-  if (first === last || !graph.has(first) || !graph.has(last)) return;
-  graph.get(first)?.add(last);
-  graph.get(last)?.add(first);
-}
-
-/** Deterministic weighted DSATUR coloring. */
-function colorGraph(graph: InterferenceGraph): Map<Symbol, number> {
-  const colors = new Map<Symbol, number>();
-  // Keep the colored-neighbor set incrementally. Recomputing it inside the
-  // sort comparator makes dense module graphs dominate the whole pipeline.
-  const saturationColors = new Map(
-    [...graph.keys()].map((symbol) => [symbol, new Set<number>()]),
-  );
-  while (colors.size < graph.size) {
-    let symbol: Symbol | undefined;
-    graph.forEach((_neighbors, candidate) => {
-      if (colors.has(candidate)) return;
-      if (
-        symbol === undefined ||
-        coloringPriority(candidate, symbol, graph, saturationColors) < 0
-      )
-        symbol = candidate;
+      names.set(binding, firstFreeName(binding, used, reservedGlobalNames));
     });
-    if (symbol === undefined) throw new Error("Uncolored symbol not found");
-    const unavailable = saturationColors.get(symbol) ?? new Set<number>();
-    let color = 0;
-    while (unavailable.has(color)) color++;
-    colors.set(symbol, color);
-    graph.get(symbol)?.forEach((neighbor) => {
-      if (!colors.has(neighbor)) saturationColors.get(neighbor)?.add(color);
+  return names;
+};
+
+/**
+ * 使える名前がいちばん少なくなったものから順に選ぶ（DSATUR）。必要な名前の種類が
+ * 少なくて済みやすい。同点なら、多く現れるもの、衝突の多いものを先にする。
+ */
+const colorBySaturation: Coloring = (bindings, reservedGlobalNames) => {
+  const names = new Map<Binding, string>();
+  const used = new Map(
+    bindings.map((binding) => [binding, namesOfFixedConflicts(binding)]),
+  );
+  // 使えない名前の数ごとに分け、それぞれを優先順に並べておく。
+  const priority = new Map(
+    [...bindings]
+      .sort(
+        (a, b) =>
+          b.occurrences - a.occurrences ||
+          b.conflicts.size - a.conflicts.size ||
+          a.id - b.id,
+      )
+      .map((binding, index) => [binding, index]),
+  );
+  const byPriority = [...priority.keys()];
+  const heaps: MinHeap[] = [];
+  const enqueue = (binding: Binding) => {
+    const saturation = used.get(binding)?.size ?? 0;
+    while (heaps.length <= saturation) heaps.push(new MinHeap());
+    heaps[saturation].push(priority.get(binding) ?? 0);
+  };
+  bindings.forEach(enqueue);
+  while (names.size < bindings.length) {
+    const level = heaps.length - 1;
+    const index = heaps[level].pop();
+    if (index === undefined) {
+      heaps.pop();
+      continue;
+    }
+    const binding = byPriority[index];
+    const unavailable = used.get(binding) ?? new Set<string>();
+    // 使えない名前が増えたものは、増えた先に入れ直してある。
+    if (names.has(binding) || unavailable.size !== level) continue;
+    const name = firstFreeName(binding, unavailable, reservedGlobalNames);
+    names.set(binding, name);
+    binding.conflicts.forEach((other) => {
+      const otherUsed = used.get(other);
+      if (!otherUsed || names.has(other) || otherUsed.has(name)) return;
+      otherUsed.add(name);
+      enqueue(other);
     });
   }
-  return colors;
+  return names;
+};
+
+class MinHeap {
+  private readonly items: number[] = [];
+
+  push(value: number): void {
+    const { items } = this;
+    let index = items.push(value) - 1;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (items[parent] <= value) break;
+      items[index] = items[parent];
+      index = parent;
+    }
+    items[index] = value;
+  }
+
+  pop(): number | undefined {
+    const { items } = this;
+    const smallest = items.at(0);
+    const last = items.pop();
+    if (last === undefined || items.length === 0) return smallest;
+    let index = 0;
+    for (;;) {
+      let child = index * 2 + 1;
+      if (child >= items.length) break;
+      if (child + 1 < items.length && items[child + 1] < items[child]) child++;
+      if (items[child] >= last) break;
+      items[index] = items[child];
+      index = child;
+    }
+    items[index] = last;
+    return smallest;
+  }
 }
 
-function coloringPriority(
-  left: Symbol,
-  right: Symbol,
-  graph: InterferenceGraph,
-  saturationColors: ReadonlyMap<Symbol, ReadonlySet<number>>,
-): number {
-  const saturationDifference =
-    (saturationColors.get(right)?.size ?? 0) -
-    (saturationColors.get(left)?.size ?? 0);
-  if (saturationDifference !== 0) return saturationDifference;
-  const weightDifference = weightOf(right) - weightOf(left);
-  if (weightDifference !== 0) return weightDifference;
-  const degreeDifference =
-    (graph.get(right)?.size ?? 0) - (graph.get(left)?.size ?? 0);
-  return degreeDifference !== 0 ? degreeDifference : left.id - right.id;
-}
-
-function weightOf(symbol: Symbol): number {
-  return symbol.references.length + 1;
-}
-
-function assignColorNames(
-  colors: ReadonlyMap<Symbol, number>,
-  reserved: ReadonlySet<string>,
-): Map<Symbol, string> {
-  const unavailable = new Set(reserved);
-  const weightByColor = new Map<number, number>();
-  const firstSymbolByColor = new Map<number, number>();
-  colors.forEach((color, symbol) => {
-    weightByColor.set(
-      color,
-      (weightByColor.get(color) ?? 0) + weightOf(symbol),
-    );
-    firstSymbolByColor.set(
-      color,
-      Math.min(firstSymbolByColor.get(color) ?? symbol.id, symbol.id),
-    );
-  });
-  const orderedColors = [...weightByColor.keys()].sort(
-    (left, right) =>
-      (weightByColor.get(right) ?? 0) - (weightByColor.get(left) ?? 0) ||
-      (firstSymbolByColor.get(left) ?? 0) -
-        (firstSymbolByColor.get(right) ?? 0),
-  );
-  const nameByColor = new Map<number, string>();
-  let counter = 0;
-  orderedColors.forEach((color) => {
-    let candidate: string;
-    do candidate = generateCandidate(counter++);
-    while (!isAvailable(candidate, unavailable));
-    unavailable.add(candidate);
-    nameByColor.set(color, candidate);
-  });
-
-  // Every candidate is an identifier token and keywords are excluded, so the
-  // separator cost around each occurrence is invariant across candidates.
-  // Occurrence count therefore gives the exact candidate-dependent byte cost.
-  const result = new Map<Symbol, string>();
-  colors.forEach((color, symbol) => {
-    const name = nameByColor.get(color);
-    if (name === undefined) throw new Error("Colored symbol has no name");
-    result.set(symbol, name);
-  });
-  return result;
-}
-
-function validateBindings(
-  chunk: Parser.Chunk,
-  original: ResolveResult,
-  names: ReadonlyMap<Symbol, string>,
-  globalRenames: ReadonlyMap<string, string> | undefined,
+/** 新しい名前でもう一度たどり、すべての参照が元と同じ変数を指すことを確かめる。 */
+function verifyNames(
+  program: LinkedProgram,
+  bindingOf: (key: Symbol | string) => Binding,
 ): void {
-  const recolored = resolveScopes(chunk, {
-    identifierName: (identifier) => {
-      const symbol = original.symbolOf(identifier);
-      if (symbol) return names.get(symbol) ?? identifier.name;
-      return original.isGlobalReference(identifier)
-        ? (globalRenames?.get(identifier.name) ?? identifier.name)
-        : identifier.name;
+  const visible = new VisibleBindings();
+  const byName = new Map<string, Binding[]>();
+  walkProgram(program, {
+    enterScope: () => {
+      visible.enterScope();
     },
+    exitScope: () => {
+      visible.exitScope().forEach(({ name }) => byName.get(name)?.pop());
+    },
+    declare: (symbol) => {
+      const binding = bindingOf(symbol);
+      visible.push(binding);
+      const sameName = byName.get(binding.name) ?? [];
+      sameName.push(binding);
+      byName.set(binding.name, sameName);
+    },
+    reference: (key, identifier) => {
+      const binding = bindingOf(key);
+      const found = byName.get(binding.name)?.at(-1);
+      if (
+        (found ?? binding) === binding &&
+        (found !== undefined || binding.kind === "global")
+      )
+        return;
+      // どちらも元の名前のままなら、入力がもともとそう書かれている。
+      if (!binding.renameable && !found?.renameable) return;
+      const line = identifier.loc?.start.line;
+      throw new Error(
+        `Renaming changed what ${binding.originalName} -> ${binding.name} refers to` +
+          (line === undefined ? "" : ` at line ${String(line)}`),
+      );
+    },
+    label: () => undefined,
   });
-  original.symbols.forEach((symbol) => {
-    if (symbol.implicit) {
-      symbol.references.forEach((identifier) => {
-        const rebound = recolored.symbolOf(identifier);
-        if (!rebound?.implicit || rebound.name !== symbol.name)
-          throw new Error(
-            `Identifier coloring changed implicit binding for symbol ${String(symbol.id)}`,
-          );
-      });
-      return;
-    }
-    [symbol.declaration, ...symbol.references].forEach((identifier) => {
-      const rebound = recolored.symbolOf(identifier);
-      if (rebound?.declaration !== symbol.declaration) {
-        const reboundOriginal = rebound
-          ? original.symbolOf(rebound.declaration)
-          : undefined;
-        throw new Error(
-          `Identifier coloring changed binding for symbol ${String(symbol.id)} ` +
-            `(${symbol.name} -> ${names.get(symbol) ?? symbol.name}, ` +
-            `declaration ${formatIdentifierLocation(symbol.declaration)}, ` +
-            `reference ${formatIdentifierLocation(identifier)}, ` +
-            `rebound to ${reboundOriginal ? `symbol ${String(reboundOriginal.id)} (${reboundOriginal.name} -> ${names.get(reboundOriginal) ?? reboundOriginal.name}) at ${formatIdentifierLocation(reboundOriginal.declaration)}` : "global"})`,
-        );
-      }
-    });
-  });
-  original.globals.forEach((binding) => {
-    binding.references.forEach((identifier) => {
-      if (!recolored.isGlobalReference(identifier))
-        throw new Error(`Identifier coloring captured global ${binding.name}`);
-    });
-  });
-}
-
-function formatIdentifierLocation(identifier: Parser.Identifier): string {
-  const location = identifier.loc?.start;
-  return location
-    ? `${String(location.line)}:${String(location.column)}`
-    : "unknown";
 }

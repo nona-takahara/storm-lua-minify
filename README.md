@@ -165,13 +165,25 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 
 安全性の条件を満たさない候補は、スイッチが有効でも実行されません。
 
-#### `--global-renaming` から短縮を保護する（※1）
+#### global名を短縮から保護する（※1）
 
-`--global-renaming`を有効にすると、このツールは「プログラム中のどこかで代入されているグローバル名」を内部専用とみなしてリネームします。
-これは通常のスクリプト内部の状態変数には安全ですが、**実行環境が直接呼び出す関数名・変数名をうまく検出できません**。
+`global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。代入せずに読むだけのglobalは短くしません。
 
-短縮から保護する必要がある名前を`never-rename-globals`へ列挙するか、前述の`--@storm export`によって保護してください。
-コマンドでは`--name-rename-globals <保護名>`を繰り返し記述します。設定ファイルでは`never-rename-globals`に保護する名前の配列を与えます。
+**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** このツールは、ゲームが使う名前の一覧を内蔵していません。次の名前は、必ず保護を指定してください。
+
+- ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）。
+- ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。
+- このツールで圧縮しない別のプログラムからも使う名前。
+
+コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
+
+```console
+storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua
+```
+
+指定しなくても守る名前は、`stormworks`での`property`だけです。ゲームがソースの文字を直接読み取るためです。
+
+`_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません。
 
 ### 機能グループ
 

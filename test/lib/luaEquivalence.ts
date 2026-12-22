@@ -11,6 +11,8 @@ local function run(source)
   local log={}
   local environment=setmetatable({},{__index=_G})
   environment._G=environment
+  -- 前のプログラムが読み込んだモジュールを拾わないようにする。
+  environment.package={loaded={}}
   function environment.out(...)
     local values=table.pack(...)
     for index=1,values.n do values[index]=show(values[index]) end

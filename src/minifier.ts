@@ -5,11 +5,16 @@ import fs from "fs";
 import { SourceNode } from "source-map";
 import { Chunk, MinifyFile } from "./ast2lua";
 import { findModuleReferences, ModuleReference } from "./linker";
-import { resolveScopes, ResolveResult } from "./resolver";
-import { assignRenames, RenameResult } from "./renamer";
 import {
-  classifyAndRenameGlobals,
+  resolveScopes,
+  ResolveResult,
+  Symbol as LocalSymbol,
+} from "./resolver";
+import { assignNames, NameAssignment } from "./renamer";
+import { LinkedModule, LinkedProgram } from "./programWalk";
+import {
   collectProgramWrittenGlobals,
+  collectRenameableGlobals,
 } from "./globalRename";
 import { insertGlobalAliases } from "./transform";
 import { SourceMetadata } from "./sourceMetadata";
@@ -90,11 +95,6 @@ export type { RuntimeProfile } from "./runtimeEnvironment";
 export type { MinifierMode } from "./options";
 export type { CompilationProgress } from "./progress";
 
-const NO_RENAME: RenameResult = {
-  nameOf: () => undefined,
-  usedNames: new Set(),
-};
-
 // DCE uses the owning minifier's fixed runtime/introspection policy. Keep its
 // facts separate from language-only facts shared by fold and optimizer analysis.
 const REMOVE_UNUSED_FACTS_CACHE_KEY = {};
@@ -168,7 +168,6 @@ function copyMap<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>): void {
 
 export class Minifier {
   readonly entryFilePath: string;
-  readonly identifiersInUse: Set<string>;
   readonly moduleSourceText: Map<string, string>;
   readonly moduleAST: Map<string, Chunk>;
   readonly moduleNameAndFileName: Map<string, string>;
@@ -182,10 +181,8 @@ export class Minifier {
   private readonly hoistedComments = new Map<Comment, SourceNode>();
   // モジュールごとのResolveパスの結果（Linkパスで一度だけ計算し使い回す）
   private readonly moduleResolve = new Map<string, ResolveResult>();
-  // モジュールごとのRenameパスの結果（初回アクセス時に計算しキャッシュする）
-  private readonly renameCache = new Map<string, RenameResult>();
-  // #8a: プログラム全体を横断して決定された「内部グローバル名 -> 短縮名」の対応
-  private globalRenames = new Map<string, string>();
+  /** 全モジュールの新しい名前。最後のAST変換が終わった後に決める。 */
+  private names?: NameAssignment;
   private readonly moduleMetadata = new Map<string, SourceMetadata>();
   private readonly diagnosticCollector?: OptimizationDiagnosticCollector;
   /** 候補として作られたとき、どの変換を試すか。`undefined`なら候補を選ぶ側。 */
@@ -219,7 +216,6 @@ export class Minifier {
     this.progress = progress;
     this.inputCache = inputCache ?? new Map<string, ParsedModuleInput>();
     this.entryFilePath = entryFilePath;
-    this.identifiersInUse = new Set<string>();
     this.moduleSourceText = new Map<string, string>();
     this.moduleAST = new Map<string, Chunk>();
     this.moduleNameAndFileName = new Map<string, string>();
@@ -581,11 +577,7 @@ export class Minifier {
   }
 
   private transformLinkedModules(): void {
-    this.progress?.addSteps(2);
-    this.progress?.startStep("Plan global names");
-    this.rebuildIdentifiersInUse();
-    this.computeGlobalRenames();
-    this.progress?.tick();
+    this.progress?.addSteps(1);
     this.progress?.startStep("Transform statements");
     this.transformAll();
     this.progress?.tick();
@@ -647,11 +639,7 @@ export class Minifier {
   }
 
   private finishOutput(cachedOutput?: SourceNode): SourceNode {
-    this.progress?.addSteps(2);
-    this.progress?.startStep("Rename identifiers");
-    this.renameAll();
-    this.progress?.tick();
-
+    this.progress?.addSteps(1);
     this.progress?.startStep("Generate Lua and source map");
     if (cachedOutput) return cachedOutput;
     this.hoistedComments.clear();
@@ -1307,10 +1295,6 @@ export class Minifier {
   }
 
   private adoptVariantState(minifier: Minifier): void {
-    this.identifiersInUse.clear();
-    minifier.identifiersInUse.forEach((name) =>
-      this.identifiersInUse.add(name),
-    );
     copyMap(minifier.moduleSourceText, this.moduleSourceText);
     copyMap(minifier.moduleAST, this.moduleAST);
     copyMap(minifier.moduleNameAndFileName, this.moduleNameAndFileName);
@@ -1319,8 +1303,7 @@ export class Minifier {
     // Adopted variants are complete; their pass callbacks belong to their owner.
     this.modulePasses.clear();
     this.wholeProgramObjectsCache = undefined;
-    copyMap(minifier.renameCache, this.renameCache);
-    this.globalRenames = new Map(minifier.globalRenames);
+    this.names = minifier.names;
     copyMap(minifier.moduleMetadata, this.moduleMetadata);
     this.linkedAstGeneration = minifier.linkedAstGeneration;
     minifier.effectiveGates.forEach((gate) => this.effectiveGates.add(gate));
@@ -1390,6 +1373,10 @@ export class Minifier {
     return this.printModule(moduleName);
   }
 
+  moduleBody(moduleName: string): readonly Parser.Statement[] {
+    return this.linkedModule(moduleName).ast.body;
+  }
+
   /**
    * requireを式（IIFE）ではなく文として展開できる場合に使う。モジュール本体が
    * 「単一の式を返すreturn文」で終わっている場合のみ結果を返す。それ以外は
@@ -1412,19 +1399,14 @@ export class Minifier {
     ).parseAsStatementsAndFinalExpression();
   }
 
-  /**
-   * 指定モジュールのRenameパス結果を返す。`renameAll`で事前に計算済みの
-   * ものをそのまま返すだけの参照用アクセサ。
-   */
-  getRenameResult(moduleName: string): RenameResult {
-    if (!this.mode.localRenaming && !this.mode.globalRenaming) {
-      return NO_RENAME;
-    }
-    const cached = this.renameCache.get(moduleName);
-    if (!cached) {
-      throw new Error(moduleName + " is not found");
-    }
-    return cached;
+  /** 識別子の新しい名前。変えない場合は`undefined`。 */
+  nameOf(identifier: Parser.Identifier): string | undefined {
+    return this.names?.nameOf(identifier);
+  }
+
+  /** `function t:f()`を`function t.f(<名前>)`として出力するとき、その引数の名前。 */
+  explicitSelfOf(fn: Parser.FunctionDeclaration): string | undefined {
+    return this.names?.explicitSelfOf(fn);
   }
 
   getFieldRename(
@@ -1453,74 +1435,80 @@ export class Minifier {
     return metadata;
   }
 
-  /**
-   * Renameパス（#20）: linkOrder（依存されている側が先）の順にモジュールごとの
-   * 短縮名を割り当てる。
-   *
-   * dofileやSLモードのrequireその場展開は、呼び出し元と同じLuaスコープに
-   * 関数で包まずに直接展開されるため、モジュールをまたいで同じ短縮名を
-   * 再利用すると本来無関係な変数同士が衝突しうる（#12）。これを安全に防ぐため、
-   * あるモジュールが実際に使った短縮名は、後続モジュールを処理する前に
-   * `identifiersInUse`（予約名の集合）へ積み増す。これにより短縮名は
-   * プログラム全体で重複しなくなる（モジュール間での再利用による圧縮は
-   * 犠牲になるが、モジュール内でのスコープに基づく再利用は維持される）。
-   */
-  private renameAll() {
-    if (!this.mode.localRenaming && !this.mode.globalRenaming) {
-      return;
-    }
-    this.linkOrder.forEach((moduleName) => {
-      const ast = this.moduleAST.get(moduleName);
-      const resolved = this.moduleResolve.get(moduleName);
-      if (!ast || !resolved) {
-        throw new Error(moduleName + " is not found");
-      }
-      const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
-      const result =
-        this.renameCache.get(moduleName) ??
-        assignRenames(
-          ast,
-          resolved,
-          this.identifiersInUse,
-          this.globalRenames,
-          new Set(
-            resolved.symbols.filter(
-              (symbol) =>
-                this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-                  symbol.declaration,
-                ).keepName,
-            ),
-          ),
-          {
-            allowLocalNameReuse:
-              !runtime.semantics.debugLocalIntrospection ||
-              this.mode.allowIntrospectionChanges === true,
-            renameLocals: this.mode.localRenaming,
-          },
-        );
-      this.renameCache.set(moduleName, result);
-      result.usedNames.forEach((name) => this.identifiersInUse.add(name));
-      this.progress?.tick();
+  /** 出力に現れる順序と入れ子で、全モジュールを1つのプログラムとして見る。 */
+  private linkedProgram(): LinkedProgram {
+    return {
+      entryModule: this.entryModule,
+      wrappedModules: this.mode.requireWrapper
+        ? this.wrappedModuleNames()
+        : undefined,
+      moduleOf: (moduleName) => this.linkedModule(moduleName),
+    };
+  }
+
+  private linkedModule(moduleName: string): LinkedModule {
+    const ast = this.moduleAST.get(moduleName);
+    const resolved = this.moduleResolve.get(moduleName);
+    if (!ast || !resolved) throw new Error(moduleName + " is not found");
+    return { ast, resolved };
+  }
+
+  /** 現在のASTに対して、全モジュールのlocalと内部グローバルの名前を決める。 */
+  private assignProgramNames(): NameAssignment | undefined {
+    if (!this.mode.localRenaming && !this.mode.globalRenaming) return undefined;
+    const keepNames = new Set<LocalSymbol>();
+    this.moduleResolve.forEach((resolved, moduleName) => {
+      const metadata = this.getSourceMetadata(moduleName);
+      resolved.symbols.forEach((symbol) => {
+        if (metadata.annotationsOfIdentifier(symbol.declaration).keepName)
+          keepNames.add(symbol);
+      });
+    });
+    return assignNames(this.linkedProgram(), {
+      renameLocals: this.mode.localRenaming,
+      allowLocalNameReuse:
+        this.mode.localNameReuse && this.lifetimeChangesAllowed(),
+      keepNames,
+      renameableGlobals: this.mode.globalRenaming
+        ? collectRenameableGlobals(
+            this.moduleResolve,
+            new Set([
+              // Keep property call spelling for the Stormworks source-layout constraint.
+              ...(this.mode.runtimeProfile === "stormworks"
+                ? ["property"]
+                : []),
+              ...(this.mode.neverRenameGlobals ?? []),
+              ...this.annotationProtectedGlobals(),
+            ]),
+          )
+        : new Set(),
+      reservedGlobalNames: new Set([
+        ...(this.mode.neverRenameGlobals ?? []),
+        // `require`関数の引数。この中に置くモジュールからは、同じ名前の
+        // グローバルが見えない。
+        ...(this.mode.requireWrapper ? ["m", "r"] : []),
+      ]),
     });
   }
 
+  private lifetimeChangesAllowed(): boolean {
+    return (
+      !runtimeEnvironmentOf(this.mode.runtimeProfile).semantics
+        .debugLocalIntrospection || this.mode.allowIntrospectionChanges === true
+    );
+  }
+
   /**
-   * Transformパス（#8b, #9）: モジュールごとにASTレベルの最適化を適用する。
-   * computeGlobalRenamesの後・renameAllの前に実行する必要がある（renameは
-   * このパスが確定させた最終的な文構造を前提に短縮名を割り当てるため）。
+   * Transformパス（#8b, #9）: モジュールごとにASTレベルの最適化を適用し、最後に
+   * 名前を決める。名前は、このパスが確定させた最終的な文構造を前提に割り当てる。
    *
    * 実行順序は 8b（エイリアス挿入）→ #9（local宣言のまとめ上げ）。
    * 8bが挿入する複数の1変数1式local文は、#9のまとめ上げ対象としてそのまま
    * 束ねられるため、8bを先に行うことで両者の効果が重なる。
    *
-   * 8bは新しい識別子ノード（エイリアスの宣言と、書き換えられた参照）を生成する。
-   * これらのノードは元のResolveパス結果には存在しないため、#9のハザード1判定
-   * （「候補文がグループ内で宣言済みの変数を参照していないか」）が正しく働くには、
-   * 8bの直後・#9の直前でResolveパスを再実行しておく必要がある。この順序を
-   * 誤ると、8bがrequire等の頻出グローバルをエイリアス化した際に、そのエイリアス
-   * 宣言自体と「エイリアス経由で呼び出す側」の文を#9が誤って1つのlocal文に
-   * まとめてしまい（エイリアス変数がまだ束縛される前のスコープで参照される形に
-   * なり）、意味が壊れる（要修正が発覚した実例）。
+   * 8bは新しい識別子ノードを生成するため、直後にResolveパスを再実行する。
+   * 怠ると、エイリアス宣言とそれを使う文を#9が1つのlocal文にまとめてしまい、
+   * 束縛される前のエイリアスを参照する形になる。
    */
   private transformAll() {
     // Global bindings are shared across linked modules. A name written in one
@@ -1530,38 +1518,35 @@ export class Minifier {
     const programWrittenGlobals = collectProgramWrittenGlobals(
       this.moduleResolve,
     );
-    // globalRenames.keys()は8aが実際にリネームした（=代入もされていた）名前のみ。
-    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、8bのエイリアス化
-    // が誤ってそれらを書き換えてしまわないよう、必ず両方をあわせてexcludeNamesに渡す。
+    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、必ず含める。
     const excludeGlobalNames = new Set([
       // Keep property call spelling for the Stormworks source-layout constraint.
       ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
       ...programWrittenGlobals,
-      ...this.globalRenames.keys(),
       ...(this.mode.neverRenameGlobals ?? []),
       ...this.annotationProtectedGlobals(),
     ]);
-    // renameAllと同じmodule順・予約名更新で仮Renameを行い、plannerのbyte costを
-    // 実際の出力名長に対する保守的な見積りにする。
-    const plannedIdentifiersInUse = new Set(this.identifiersInUse);
-    this.linkOrder.forEach((moduleName) => {
-      const ast = this.moduleAST.get(moduleName);
-      let resolved = this.moduleResolve.get(moduleName);
-      if (!ast || !resolved) {
-        throw new Error(moduleName + " is not found");
-      }
-
-      const passes = this.passesFor(moduleName);
-      if (this.gateOpen("globalAlias")) {
-        passes.run("global-alias", (currentResolve) => {
+    if (this.gateOpen("globalAlias"))
+      this.linkOrder.forEach((moduleName) => {
+        const { ast } = this.linkedModule(moduleName);
+        this.passesFor(moduleName).run("global-alias", (currentResolve) => {
           const changed = insertGlobalAliases(ast, currentResolve, {
             excludeNames: excludeGlobalNames,
           });
           if (changed) this.effectiveGates.add("globalAlias");
           return { changed, invalidatesResolve: changed };
         });
-      }
-      resolved = passes.resolved;
+      });
+
+    const schedules =
+      this.gateOpen("localMerge") ||
+      this.gateOpen("localHoist") ||
+      this.gateOpen("tableRead");
+    // 文をまとめる損得は名前の長さで変わるので、いまのASTで一度名前を決めておく。
+    const provisionalNames = schedules ? this.assignProgramNames() : undefined;
+    this.linkOrder.forEach((moduleName) => {
+      const { ast } = this.linkedModule(moduleName);
+      const passes = this.passesFor(moduleName);
       const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
       // This immutable identity includes runtime, assumptions and analysis policy.
       const optimizerPolicy = Object.freeze({
@@ -1579,48 +1564,7 @@ export class Minifier {
       const optimizerAnalysis = () => passes.optimizerAnalysis(optimizerPolicy);
       const localResources = analyzeLocalResourceUsage(ast);
 
-      const lifetimeChangesAllowed =
-        !runtime.semantics.debugLocalIntrospection ||
-        this.mode.allowIntrospectionChanges === true;
-      const localNameReuseEnabled =
-        this.mode.localNameReuse && lifetimeChangesAllowed;
-      const keepNames = new Set(
-        resolved.symbols.filter(
-          (symbol) =>
-            this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-              symbol.declaration,
-            ).keepName,
-        ),
-      );
-      if (
-        this.gateOpen("localMerge") ||
-        this.gateOpen("localHoist") ||
-        this.gateOpen("tableRead")
-      ) {
-        const provisionalAnalysis =
-          !this.mode.localRenaming && !this.mode.globalRenaming
-            ? undefined
-            : optimizerAnalysis();
-        const provisionalRenames =
-          !this.mode.localRenaming && !this.mode.globalRenaming
-            ? NO_RENAME
-            : assignRenames(
-                ast,
-                resolved,
-                plannedIdentifiersInUse,
-                this.globalRenames,
-                keepNames,
-                {
-                  allowLocalNameReuse: localNameReuseEnabled,
-                  renameLocals: this.mode.localRenaming,
-                  analysis: provisionalAnalysis
-                    ? {
-                        facts: provisionalAnalysis.facts,
-                        liveness: provisionalAnalysis.symbolLiveness,
-                      }
-                    : undefined,
-                },
-              );
+      if (schedules) {
         passes.run("statement-scheduler", (currentResolve) => {
           const analysis = optimizerAnalysis();
           analysis.interprocedural.diagnostics.forEach((diagnostic) =>
@@ -1654,7 +1598,7 @@ export class Minifier {
             facts: analysis.facts,
             dataflow: analysis.statementDataflow,
             outputNameLengthOf: (symbol) =>
-              (provisionalRenames.nameOf(symbol.declaration) ?? symbol.name)
+              (provisionalNames?.nameOf(symbol.declaration) ?? symbol.name)
                 .length,
             preserveRequireSplice: !this.mode.requireWrapper,
             enableLocalPacking: this.gateOpen("localHoist"),
@@ -1701,73 +1645,9 @@ export class Minifier {
         });
       }
 
-      resolved = passes.resolved;
-      if (this.mode.localRenaming || this.mode.globalRenaming) {
-        const finalKeepNames = new Set(
-          resolved.symbols.filter(
-            (symbol) =>
-              this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-                symbol.declaration,
-              ).keepName,
-          ),
-        );
-        // plannedIdentifiersInUse advances in the same link order as renameAll.
-        // Cache this final-generation result so Print does not rebuild the same
-        // facts, CFG, liveness, graph, and binding proof a second time.
-        const finalRename = assignRenames(
-          ast,
-          resolved,
-          plannedIdentifiersInUse,
-          this.globalRenames,
-          finalKeepNames,
-          {
-            allowLocalNameReuse: localNameReuseEnabled,
-            renameLocals: this.mode.localRenaming,
-            analysis: {
-              facts: optimizerAnalysis().facts,
-              liveness: optimizerAnalysis().symbolLiveness,
-            },
-          },
-        );
-        this.renameCache.set(moduleName, finalRename);
-        finalRename.usedNames.forEach((name) =>
-          plannedIdentifiersInUse.add(name),
-        );
-      }
       this.progress?.tick();
     });
-  }
-
-  /**
-   * #8aのGlobal Renameパス: リンクされた全モジュールを横断して、代入されている
-   * グローバル（neverRenameGlobalsに含まれるものを除く）に短縮名を割り当てる。
-   * グローバルは1つのランタイム束縛をモジュール間で共有するため、この判定・採番は
-   * renameAll（モジュールごとに独立して行うローカルのリネーム）より前に、
-   * 一度だけ行う必要がある。
-   *
-   * 選ばれた短縮名はrenameAllの前にidentifiersInUseへ予約し、元の長い名前の予約は
-   * 解除する（もう出力に現れないため）。順序を誤ると、
-   * ローカルの短縮名がグローバルの新しい短縮名と衝突しうる。
-   */
-  private computeGlobalRenames() {
-    if (!this.mode.globalRenaming) {
-      return;
-    }
-    const neverRename = new Set([
-      // Keep property call spelling for the Stormworks source-layout constraint.
-      ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
-      ...(this.mode.neverRenameGlobals ?? []),
-      ...this.annotationProtectedGlobals(),
-    ]);
-    this.globalRenames = classifyAndRenameGlobals(
-      this.moduleResolve,
-      neverRename,
-      this.identifiersInUse,
-    );
-    this.globalRenames.forEach((shortName, originalName) => {
-      this.identifiersInUse.add(shortName);
-      this.identifiersInUse.delete(originalName);
-    });
+    this.names = this.assignProgramNames();
   }
 
   /**
@@ -1953,15 +1833,6 @@ export class Minifier {
     return changedModules;
   }
 
-  private rebuildIdentifiersInUse(): void {
-    this.identifiersInUse.clear();
-    this.moduleResolve.forEach((resolved) => {
-      resolved.globals.forEach((binding) =>
-        this.identifiersInUse.add(binding.name),
-      );
-    });
-  }
-
   /**
    * エントリファイルから到達可能な全モジュールをASTレベルで解決するLinkパス（#18）。
    * - ファイルごとのパースは一度だけ行う（同一モジュールの多重require/dofileの重複排除）
@@ -2057,12 +1928,17 @@ export class Minifier {
     return targets;
   }
 
-  private printModuleWithRequireWrapper(): SourceNode {
+  /** `-m`で、`require`関数の中に置くモジュール。 */
+  private wrappedModuleNames(): string[] {
     const targets = this.collectRequireTargets();
-    const moduleNames = this.linkOrder.filter(
+    return this.linkOrder.filter(
       (moduleName) =>
         moduleName !== this.entryModule && targets.has(moduleName),
     );
+  }
+
+  private printModuleWithRequireWrapper(): SourceNode {
+    const moduleNames = this.wrappedModuleNames();
     const wrapperAst = buildRequireWrapperAst(moduleNames);
     const entryAst = this.moduleAST.get(this.entryModule);
     const entryFileName = this.moduleNameAndFileName.get(this.entryModule);
