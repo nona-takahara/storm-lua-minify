@@ -41,6 +41,20 @@ export const optimizationOptionDefinitions = [
     defaultValue: true,
   },
   {
+    key: "memberAliasing",
+    name: "member-aliasing",
+    parent: "identifierOptimizations",
+    defaultValue: false,
+    // 中の関数が実行中に差し替わらないと分かっている実行環境でだけ、既定で行う。
+    defaultByRuntime: { stormworks: true },
+  },
+  {
+    key: "literalAliasing",
+    name: "literal-aliasing",
+    parent: "identifierOptimizations",
+    defaultValue: true,
+  },
+  {
     key: "statementOptimizations",
     name: "statement-optimizations",
     parent: "optimizations",

@@ -42,6 +42,8 @@ export interface NameAssignmentOptions {
   readonly allowLocalNameReuse: boolean;
   /** 名前を変えないlocal。 */
   readonly keepNames: ReadonlySet<Symbol>;
+  /** `renameLocals`によらず、必ず名前を付けるlocal。 */
+  readonly generatedLocals: ReadonlySet<Symbol>;
   /** 名前を変えてよいグローバル。 */
   readonly renameableGlobals: ReadonlySet<string>;
   /** グローバルの新しい名前に使えない名前。 */
@@ -57,6 +59,8 @@ export interface NameAssignment {
    */
   explicitSelfOf(fn: Parser.FunctionDeclaration): string | undefined;
   readonly globalNames: ReadonlyMap<string, string>;
+  /** 出力に現れるすべての変数名の合計。 */
+  readonly bytes: number;
 }
 
 /** 名前を付ける対象1つ。グローバルとlabelも同じ形で扱う。 */
@@ -95,9 +99,10 @@ export function assignNames(
       occurrences: 0,
       renameable: isGlobal
         ? options.renameableGlobals.has(key)
-        : options.renameLocals &&
-          !options.keepNames.has(key) &&
-          originalName !== "_ENV",
+        : options.generatedLocals.has(key) ||
+          (options.renameLocals &&
+            !options.keepNames.has(key) &&
+            originalName !== "_ENV"),
       conflicts: new Set(),
       name: originalName,
     };
@@ -140,6 +145,10 @@ export function assignNames(
   };
   return {
     nameOf: newNameOf,
+    bytes: bindings.reduce(
+      (sum, { name, occurrences }) => sum + name.length * occurrences,
+      0,
+    ),
     explicitSelfOf: newNameOf,
     globalNames: new Map(
       globals

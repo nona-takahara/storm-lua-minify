@@ -28,17 +28,31 @@ export function collectProgramWrittenGlobals(
   return written;
 }
 
-/** グローバルを文字列の名前で読み書きできるもの。 */
-const DYNAMIC_ACCESS_GLOBALS = [
-  "_ENV",
-  "_G",
-  "debug",
-  "getfenv",
-  "load",
-  "loadfile",
-  "loadstring",
-  "setfenv",
-];
+/**
+ * グローバルを、文字列の名前を通して読み書きするかもしれないか。
+ * - `replaced`: `_G`や`_ENV`を使う。どのグローバルも差し替わりうる。
+ * - `loaded`: `load`などで、別のコードがグローバルを読み書きしうる。
+ */
+export function dynamicGlobalAccess(
+  resolves: Iterable<ResolveResult>,
+  runtimeProfile: RuntimeProfile,
+): "none" | "loaded" | "replaced" {
+  let result: "none" | "loaded" = "none";
+  for (const { globals, symbols } of resolves) {
+    if (
+      ["_ENV", "_G", "getfenv", "setfenv"].some((name) => globals.has(name)) ||
+      symbols.some(({ name }) => name === "_ENV")
+    )
+      return "replaced";
+    if (
+      ["load", "loadfile", "loadstring"].some((name) => globals.has(name)) ||
+      // Stormworksの`debug`は、文字を出力する`debug.log`だけを持つ。
+      (runtimeProfile !== "stormworks" && globals.has("debug"))
+    )
+      result = "loaded";
+  }
+  return result;
+}
 
 /** Stormworksが名前で探して呼び出す関数。 */
 const STORMWORKS_CALLBACK = /^(?:on[A-Z]|httpReply$)/;
@@ -49,13 +63,8 @@ export function collectRenameableGlobals(
   neverRename: ReadonlySet<string>,
   runtimeProfile: RuntimeProfile,
 ): Set<string> {
-  const resolves = [...moduleResolve.values()];
-  const accessesByName = resolves.some(
-    ({ globals, symbols }) =>
-      DYNAMIC_ACCESS_GLOBALS.some((name) => globals.has(name)) ||
-      symbols.some(({ name }) => name === "_ENV"),
-  );
-  if (accessesByName) return new Set();
+  if (dynamicGlobalAccess(moduleResolve.values(), runtimeProfile) !== "none")
+    return new Set();
   return new Set(
     [...collectProgramWrittenGlobals(moduleResolve)].filter(
       (name) =>

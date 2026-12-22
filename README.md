@@ -145,7 +145,9 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | `local-name-reuse`                     | ON                               | 生存期間が重ならないlocalで同じ名前を再利用します                           |
 | `global-renaming`                      | `lua53`: OFF<br>`stormworks`: ON | 内部で使うglobal名を短くします（※1）                                        |
 | `field-renaming`                       | ON                               | 安全に変更できるfield名を短くします                                         |
-| `global-aliasing`                      | ON                               | プログラム内で代入されず、繰り返し参照するglobalへ短いlocal名を割り当てます |
+| `global-aliasing` | ON | よく使う外部のglobalに、短い別名を付けます |
+| `member-aliasing` | `lua53`: OFF<br>`stormworks`: ON | `screen.drawText`など、よく使うAPIの関数に短い別名を付けます |
+| `literal-aliasing` | ON | 同じ長い文字列や数値を何度も書くとき、短い別名にまとめます |
 | `local-declaration-merging`            | ON                               | 連続するlocal宣言をまとめます                                               |
 | `local-declaration-hoisting`           | ON                               | local宣言を移動してまとめやすくします                                       |
 | `table-read-merging`                   | ON                               | tableを読み取るlocal宣言をまとめます                                        |
@@ -186,7 +188,7 @@ storm-lua-minify --assume-closed-field-names --never-rename-field ui_id script.l
 | 機能グループ               | 個別スイッチ                                                                                                     |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `optimizations`            | 以下の全機能グループ（他の機能グループ設定の方が優先されます）                                                   |
-| `identifier-optimizations` | `local-renaming`, `local-name-reuse`, `global-renaming`, `field-renaming`, `global-aliasing`                     |
+| `identifier-optimizations` | `local-renaming`, `local-name-reuse`, `global-renaming`, `field-renaming`, `global-aliasing`, `member-aliasing`, `literal-aliasing`                     |
 | `statement-optimizations`  | `local-declaration-merging`, `local-declaration-hoisting`, `table-read-merging`, `field-sensitive-table-effects` |
 | `constant-optimizations`   | `constant-expression-evaluation`, `local-constant-propagation`, `interprocedural-constant-propagation`           |
 | `function-optimizations`   | `parameter-pruning`, `function-inlining`, `function-specialization`                                              |

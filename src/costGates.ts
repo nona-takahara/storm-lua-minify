@@ -33,6 +33,27 @@ export const costGates = [
     enabled: (mode) => mode.fieldRenaming,
   },
   {
+    key: "literalAlias",
+    label: "literal aliasing",
+    pass: "literal-aliasing-final-cost",
+    stage: "print",
+    enabled: (mode) => mode.literalAliasing,
+  },
+  {
+    key: "memberAlias",
+    label: "member aliasing",
+    pass: "member-aliasing-final-cost",
+    stage: "print",
+    enabled: (mode) => mode.memberAliasing,
+  },
+  {
+    key: "globalAlias",
+    label: "global aliasing",
+    pass: "global-aliasing-final-cost",
+    stage: "print",
+    enabled: (mode) => mode.globalAliasing,
+  },
+  {
     key: "localMerge",
     label: "local declaration merging",
     pass: "local-declaration-merging-final-cost",
@@ -53,13 +74,6 @@ export const costGates = [
     pass: "table-read-merging-final-cost",
     stage: "transform",
     enabled: (mode) => mode.tableReadMerging && lifetimeChangesAllowed(mode),
-  },
-  {
-    key: "globalAlias",
-    label: "global aliasing",
-    pass: "global-aliasing-final-cost",
-    stage: "transform",
-    enabled: (mode) => mode.globalAliasing,
   },
   {
     key: "exportDce",
