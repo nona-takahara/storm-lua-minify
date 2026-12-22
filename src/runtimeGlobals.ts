@@ -49,7 +49,7 @@ export const STANDARD_GLOBALS = new Set([
   "xpcall",
 ]);
 
-/** 実行環境が用意する名前。プログラムが代入していても、内部用とはみなさない。 */
+/** 実行環境が用意する名前。 */
 export const RUNTIME_GLOBALS: ReadonlySet<string> = new Set([
   ...EXTERNAL_GLOBALS,
   ...STANDARD_GLOBALS,

@@ -25,8 +25,6 @@ export const optimizationOptionDefinitions = [
     name: "global-renaming",
     parent: "identifierOptimizations",
     defaultValue: false,
-    // ゲームが名前で探す関数や変数を判別できる実行環境でだけ、既定で行う。
-    defaultByRuntime: { stormworks: true },
   },
   {
     key: "fieldRenaming",
