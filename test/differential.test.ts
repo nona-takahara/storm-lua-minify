@@ -34,8 +34,15 @@ describe("randomly generated programs", () => {
   );
 
   test.each([
-    ["inline", { runtimeProfile: "stormworks" }],
-    ["-m", { runtimeProfile: "stormworks", requireWrapper: true }],
+    ["inline", { runtimeProfile: "stormworks", globalRenaming: true }],
+    [
+      "-m",
+      {
+        runtimeProfile: "stormworks",
+        requireWrapper: true,
+        globalRenaming: true,
+      },
+    ],
     ["-m for plain Lua", { runtimeProfile: "lua53", requireWrapper: true }],
   ] satisfies [string, MinifierMode][])(
     "behave the same when split into modules (%s)",
