@@ -2,12 +2,13 @@ import Parser from "luaparse";
 import { decodeLuaStringLiteral } from "./luaString";
 
 const encoder = new TextEncoder();
-const byteLength = (text: string): number => encoder.encode(text).length;
+/** 出力したときのバイト数。 */
+export const utf8Length = (text: string): number => encoder.encode(text).length;
 
 /** 同じ長さなら先の候補を残す。元の表記を先頭に置けば、伸びることがない。 */
 function shortest(candidates: readonly string[]): string {
   return candidates.reduce((best, candidate) =>
-    byteLength(candidate) < byteLength(best) ? candidate : best,
+    utf8Length(candidate) < utf8Length(best) ? candidate : best,
   );
 }
 

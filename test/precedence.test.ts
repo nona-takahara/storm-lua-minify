@@ -8,6 +8,7 @@ import { executeLua } from "./lib/luaExecution";
 function minifyExpression(exprSource: string): string {
   return minifyTemporaryLuaSource(`return ${exprSource}\n`, {
     requireWrapper: false,
+    constantOptimizations: false,
   }).code;
 }
 

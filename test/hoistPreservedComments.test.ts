@@ -3,7 +3,10 @@ import { SourceMapConsumer } from "source-map";
 import { describe, expect, test } from "vitest";
 import { createCliProgram } from "../src/cliOptions";
 import { parseConfiguration } from "../src/config";
-import { minifyTemporaryLuaProject } from "./lib/minifierHarness";
+import {
+  minifyTemporaryLuaProject,
+  minifyTemporaryLuaSource,
+} from "./lib/minifierHarness";
 
 const files = {
   "dependency.lua": `--# dependency header
@@ -54,6 +57,14 @@ describe("hoisting preserved comments from the head of the entry file", () => {
       code.indexOf("package.loaded"),
     );
     expect(() => Parser.parse(code, { luaVersion: "5.3" })).not.toThrow();
+  });
+
+  test("keeps a comment whose statement is removed", () => {
+    const { code } = minifyTemporaryLuaSource(
+      "--# license\nlocal width=9\nprint(width)\n--# note\nlocal unused=3 --# end",
+      { runtimeProfile: "stormworks" },
+    );
+    expect(code).toBe("--# license\nprint(9)\n--# note\n--# end");
   });
 
   test("ends the run at a blank line", () => {
