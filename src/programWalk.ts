@@ -3,13 +3,9 @@ import { Chunk } from "./ast2lua";
 import { matchModuleCall } from "./linker";
 import { SharedModules } from "./sharedModules";
 import { walkBlockDeep } from "./astWalk";
-import { buildRequireWrapperAst } from "./generatedAst";
-import {
-  collectWrittenSymbols,
-  ResolveResult,
-  resolveScopes,
-  Symbol,
-} from "./resolver";
+import { GeneratedStatement } from "./generatedAst";
+import { RequireWrapper } from "./requireWrapper";
+import { collectWrittenSymbols, ResolveResult, Symbol } from "./resolver";
 
 export interface LinkedModule {
   readonly ast: Chunk;
@@ -19,8 +15,10 @@ export interface LinkedModule {
 /** 出力でのモジュールの並びを決めるのに必要な情報。 */
 export interface LinkedProgram {
   readonly entryModule: string;
-  /** `require`関数の中に、1つずつ関数で包んで置くモジュール。展開する場合は`undefined`。 */
-  readonly wrappedModules?: readonly string[];
+  /** `require`の箇所に、モジュールの本体を展開するか。`-m`では、呼び出しのまま残す。 */
+  readonly expandsRequire: boolean;
+  /** `-m`で先頭に置く`require`関数。読み込むモジュールがなければ`undefined`。 */
+  readonly requireWrapper?: RequireWrapper;
   moduleOf(moduleName: string): LinkedModule;
   /** 本体を先頭の関数に置き、読み込む場所では呼び出すだけのモジュール。 */
   readonly sharedModules?: SharedModules;
@@ -48,12 +46,6 @@ export interface ProgramVisitor {
   /** 出力に現れる式。中の式より先に呼ばれる。 */
   expression?(expression: Parser.Expression, resolved: ResolveResult): void;
 }
-
-/** `-m`で出力する`require`関数の引数。名前は変えられない。 */
-export const REQUIRE_PARAMETERS: readonly Symbol[] = resolveScopes({
-  type: "Chunk",
-  body: [buildRequireWrapperAst([])],
-}).symbols;
 
 /** 関数の中を除いて、`return`があるか。 */
 function containsReturn(body: readonly Parser.Statement[]): boolean {
@@ -208,7 +200,7 @@ export function walkProgram(
   program: LinkedProgram,
   visitor: ProgramVisitor,
 ): void {
-  const expandsRequire = program.wrappedModules === undefined;
+  const { expandsRequire } = program;
 
   const scoped = (isFunction: boolean, visit: () => void) => {
     visitor.enterScope(isFunction);
@@ -287,8 +279,11 @@ export function walkProgram(
         : undefined;
     };
 
-    const statement = (node: Parser.Statement): void => {
+    const statement = (node: GeneratedStatement): void => {
       switch (node.type) {
+        case "ModuleSplice":
+          walkModule(node.moduleName);
+          return;
         case "LocalStatement": {
           const finalExpression = splicedRequire(node);
           const symbol = resolved.symbolOf(node.variables[0]);
@@ -441,17 +436,10 @@ export function walkProgram(
   scoped(true, () => {
     if (program.prelude)
       walkerOf(program.prelude.resolved).block(program.prelude.ast.body);
-    if (program.wrappedModules)
-      scoped(true, () => {
-        REQUIRE_PARAMETERS.forEach((symbol) => {
-          visitor.declare(symbol, symbol.declaration);
-        });
-        program.wrappedModules?.forEach((moduleName) => {
-          scoped(true, () => {
-            walkModule(moduleName);
-          });
-        });
-      });
+    if (program.requireWrapper)
+      walkerOf(program.requireWrapper.resolved).block(
+        program.requireWrapper.ast.body,
+      );
     program.sharedModules?.moduleNames.forEach((moduleName) => {
       const identifier = program.sharedModules?.functionOf(moduleName);
       const symbol = identifier && program.sharedModules?.symbolOf(identifier);
