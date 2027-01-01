@@ -99,6 +99,8 @@ local、label、内部用のglobalの新しい名前は、ほかの変換がす�
 
 2つの変数に同じ名前を付けてよいかは、Luaの見え方の規則だけで決めます。変数Aを参照する場所で、Aより後に宣言した変数Bが見えているなら、同じ名前にはできません。それ以外は同じ名前にできます。`src/programWalk.ts`が、出力と同じ順序と入れ子で全モジュールをたどり、この関係を集めます。`require`などの展開方法を変えるときは、`src/ast2lua.ts`とこのファイルを一緒に変えてください。割り当てた後には、出力の各参照が元の変数へ届くことをもう一度たどって確かめ、違えば例外にします。
 
+`global-renaming`で短くするのは、プログラムのどこかで代入しているglobalだけです。代入せずに読むだけのglobalは短くしません。保護を指定しなくても、`stormworks`では`property`を短くしません。ゲームがソースの文字を直接読み取るためです。`_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません（`src/globalRename.ts`）。
+
 ### 別名
 
 よく使うglobal、APIの関数、リテラルには、プログラムの先頭で別名を付けます（`src/aliases.ts`）。ASTは書き換えません。どの式の位置に別名を出力するかを対応表として持ち、`src/programWalk.ts`と`src/ast2lua.ts`が参照します。
@@ -106,6 +108,17 @@ local、label、内部用のglobalの新しい名前は、ほかの変換がす�
 別名を増やすと1文字の名前が足りなくなり、ほかの変数が長くなることがあります。そこで、別名の選び方を4通り試し、それぞれ全変数の名前まで決めてから、合計がいちばん短いものを選びます。
 
 対象は、globalの名前の一覧ではなく、プログラムの中での使い方で決めます。代入しているglobalと、値をほかの変数へ渡したり中身へ代入したりしているtableを除きます。tableが実行環境にあるかどうかは調べません。
+
+### Stormworksのproperty呼び出し
+
+`runtimeProfile: "stormworks"` では、グローバルの `property` に対するメソッド呼び出しを、1行に1つずつ出力します。
+
+- 呼び出しの前に改行を入れます。`requiredWhitespace: " "` でも、同じテーブル・引数リスト・入れ子の式にある呼び出しを別の行に置きます。
+- メソッド名によらず適用します。
+- `property`には、自動で付けるglobalの別名も、名前の短縮も行いません。
+- 同じ名前のローカル変数や仮引数は対象外です。
+- 入力で別名を経由して呼び出している箇所を、`property.method(...)`の形へ戻す機能はありません。
+- テーブルの末尾カンマは強制しません。
 
 ### localのインライン展開と、冗長な構文の除去
 
@@ -123,7 +136,9 @@ localをインライン展開すると、式の評価順序が変わります。
 
 ### `-m`の`require`関数
 
-`src/requireWrapper.ts`が、Luaで書いたひな形から`require`関数を作ります。Lua 5.3の`require`と見分けが付かないことを目標にします。`require`、`package.loaded`、モジュール名は、圧縮したコードの外からも見えるので、短くなるとしても変えません。内部の変数はlocalにし、プログラムのグローバル変数を隠さない名前を割り当てます。
+`src/requireWrapper.ts`が、Luaで書いたひな形から`require`関数を作ります。Lua 5.3の`require`と見分けが付かないことを目標にします。`require`するモジュールがなければ、この関数は出力しません。結果は`package.loaded`に保存し、`package`がない実行環境では`package`も用意します。ファイルにまとめていないモジュールを実行時に`require`すると、元の`require`を呼び出します。元の`require`がない実行環境ではエラーになります。
+
+`require`、`package.loaded`、モジュール名は、圧縮したコードの外からも見えるので、短くなるとしても変えません。内部の変数はlocalにし、プログラムのグローバル変数を隠さない名前を割り当てます。
 
 次の2点は、本物と異なります。
 
@@ -132,13 +147,31 @@ localをインライン展開すると、式の評価順序が変わります。
 
 ### 複数箇所で`require`するモジュール
 
-`-m`を使わないとき、2か所以上で`require`するモジュールは、本体を先頭のlocal関数に一度だけ置けます（`src/sharedModules.ts`）。既定では行わず、`module-sharing`を有効にしたときだけ行います。読み込む場所では、その関数を呼びます。結果は使い回さず、展開したときと同じく毎回実行します。ファイル全体への`...`を使うモジュールは、関数で包むと意味が変わるので対象にしません。
+`-m`を使わないとき、2か所以上で`require`するモジュールのうち、出力が短くなるものは、本体を先頭のlocal関数に一度だけ置けます（`src/sharedModules.ts`）。既定では行わず、`module-sharing`を有効にしたときだけ行います。読み込む場所では、その関数を呼びます。結果は使い回さず、展開したときと同じく毎回実行します。ファイル全体への`...`を使うモジュールは、関数で包むと意味が変わるので対象にしません。
 
 ASTは書き換えず、`LinkedProgram.sharedModules`として`src/programWalk.ts`と`src/ast2lua.ts`が参照します。
+
+### `--#`コメントの出力位置
+
+既定では、エントリのファイルの先頭にある`--#`コメントを、出力の先頭に集めます。`-m`を指定したときは、`require`関数の定義より前に置きます。
+
+- ここでの「先頭」は、ファイルの先頭から空行を挟まずに続くコメントの塊のことです。通常の`--`コメントが混ざっていても塊は続き、空行が1つでも入るとそこで終わります。
+- 塊に入らない`--#`コメントは、元の位置に出力します。
+- `require`や`dofile`で読み込むファイルのコメントは集めません。
 
 ### 設定ファイルのひな形
 
 `--init`と`--init-stormworks`が作る設定ファイルは、`src/profiles`のJSONをひな形にします。形は設定ファイルと同じです。ゲームが使う名前など、実行環境に固有の設定はコードに書かず、このJSONに置きます。ゲームの更新でコールバックが増えたときも、`stormworks.json`の`never-rename-globals`に加えます。APIが使うfield名は、`never-rename-fields`に加えます。
+
+作った設定ファイルでは`global-renaming`が有効で、`never-rename-globals`には次の名前が順に入ります。
+
+1. `--init-stormworks`では、ひな形にあるゲームが使う名前（`onTick`、`onDraw`、`httpReply`、`g_savedata`など）
+2. `script.lua`と`require`先で代入しているglobalの、残りの名前
+
+- `--init-stormworks`では、`never-rename-fields`に、Stormworks APIが使う主なfield名（`id`、`name`など）も入ります。これは`assume-closed-field-names`を有効にしたときだけ働きます。APIへ渡さないと分かっている名前は、利用者が消せます。
+- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
+- ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
+- 同じ名前のファイルが既にあるときは、上書きせずにエラーにします。
 
 ### オプションを切り離す判断基準
 
@@ -174,6 +207,54 @@ ASTは書き換えず、`LinkedProgram.sharedModules`として`src/programWalk.t
 `assume-closed-field-names`は変換単位ではなく仮定です。`field-renaming`が実行する短縮は同じで、どのfieldを短縮してよいかの判断を、tableの同一性の証明（`wholeProgramFieldRenames.ts`）から「プログラムが定義する名前は外部から名前で参照されない」という仮定に基づく名前単位の判断（`wholeProgramFieldNames.ts`）へ替えます。証明できない参照を仮定へ移すので、仮定モードの層に置き、既定では有効にしません。名前単位の判断が拒否した理由は、証明版と同じ`whole-program-field-rename`診断に出ます。
 
 新しい変換を追加するときは、まず既存の末端スイッチと上記の境界が一致するかを確認します。一致する場合はその変換単位へ挿入し、異なる仮定や観測経路を持つ場合は新しい末端スイッチを作ります。単に同じファイルへ実装されていることは、スイッチをまとめる理由にしません。
+
+### 名前単位のfield短縮（`assume-closed-field-names`）
+
+既定の`field-renaming`は、あるfieldがどのtableに属するかを一つずつ証明できたときだけ、そのfieldを短縮します。クラスのインスタンスを引数・配列・fieldで受け渡すプログラムでは、証明できない参照が多く、短縮できるfieldが少なくなります。`assume-closed-field-names`は、証明の代わりに名前単位で判断し、次の条件をすべて満たす名前を、全モジュールで同じ短い名前に置き換えます。
+
+- プログラムが定義している（`t.name = ...`、`{ name = ... }`、`function t.name()`、`function t:name()`のいずれかがある）
+- 外部の値を経由して読み書きされていない（後述）
+- 文字列としても現れない（`"name"`、`t["name"]`を含む）。実行時に文字列でfieldを引く表のキーを守るためです
+- 計算したキーで引く表（`handlers[name]`）の、識別子形式のキーではない。`local`変数かfieldに入れた表のconstructorとその後のfield代入を対象にします
+- `__`で始まる名前、Lua標準ライブラリの表から読む名前、文字列のメソッド名、`never-rename-fields`に指定した名前ではない
+- `--@storm export`／`--@storm keep-name`を付けた文に現れない
+- 短縮すると文字数が減る
+
+```console
+storm-lua-minify --assume-closed-field-names --never-rename-global g_savedata --never-rename-field ui_id script.lua
+```
+
+```json
+{
+  "assume-closed-field-names": true,
+  "never-rename-globals": ["g_savedata"],
+  "never-rename-fields": ["ui_id"]
+}
+```
+
+「外部の値」は、次のglobalを起点に、代入・引数・戻り値・`for`の変数・`table.insert`を通って届く値です。
+
+- プログラムが代入していないglobal（`server`、`property`など）。Lua標準のものは除きます
+- `never-rename-globals`か`--@storm export`、`--@storm keep-name`で保護したglobalのうち、関数以外を代入しているもの
+
+外部の値に対して読み書きしたfield名と、外部の関数へ渡したtable constructorのキーは短縮しません。追跡の範囲は次の通りです。
+
+- テーブル本体を受け渡す場合に限ります。`dial.value`のように値を一つ取り出した結果は、field名を介した追跡に使いません。
+- 関数の戻り値は、引数をそのまま返す場合と、外部の値を直接返す場合に追います。
+- 引数として渡す先は、呼び出し先を特定できる場合に追います。特定できない呼び出し（`obj:new(data)`のように受け手の型が分からない呼び出し）は、同じ名前の関数がプログラム内に1つだけのときに限って追い、2つ以上あれば追いません。
+
+セーブデータ（`g_savedata`）のように、プログラムが代入し、外部も読み書きするglobalは、上の2つ目の方法で保護する必要があります。保護しないと中のfield名も短縮し、保存済みのデータを読めなくなります。`--init-stormworks`で作る設定ファイルでは、保護済みです。
+
+この仮定が成り立たないと、コードの動作が変わります。次のような場合は、`never-rename-fields`か`--@storm keep-name`で保護します。
+
+- セーブデータを、`g_savedata`を経由せずに別のtableへ読み出してから使う場合など、ツールが外部の値と判別できないfield名
+- 外部の値を、呼び出し先を特定できない呼び出し（同名の関数が複数ある`obj:new(data)`など）へ渡し、その中で読み書きするfield。追跡が届かないため、名前が自分のプログラムのfieldと重なるなら保護が必要です
+- 計算したキーで引く表を、引数や関数の戻り値として受け取っていて、`local`変数やfieldに入れた生成元と結びつけられない場合
+- 文字列を連結して組み立てたキー（`t["get_" .. kind]`）で引くfield
+- `load`や`_ENV`への文字列で参照するfield
+- `pairs`で走査した順序や、`json.stringify`・`tostring`で出力したfield名に依存する処理。短縮でfield名が変わり、走査順も変わりえます
+
+短縮されなかった名前と理由は、`collectOptimizationDiagnostics`の`whole-program-field-rename`診断（`reason`が`external-value`、`string-key`、`unowned-field`、`external-contract`、`keep-name`、`reserved-key`など）で確認できます。動作の比較には[`verify:closed-field-names`](#assume-closed-field-namesの動作確認)を使います。
 
 ### コンパイル進捗の調整
 

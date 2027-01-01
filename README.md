@@ -4,6 +4,8 @@
 
 Stormworks: Build and Rescue 以外の用途にも使用可能です。
 
+各機能の細かい動作は[開発者向けガイド](DEVELOPMENT.md)にまとめています。
+
 # 使い方
 
 実行にはNode.js 24以上が必要です。
@@ -18,21 +20,14 @@ npx storm-lua-minify script.lua
 
 - オプションを設定しないと `require` / `dofile` 先を呼び出し位置へ直接展開する、Stormworks向けLuaを外部で作成する場合に馴染みのある方式となります。
   - ただし、実装上の制約により、文中で `require` を使用するとfunctionで包んで展開されることがあるので注意してください。
-  - 同じモジュールを複数箇所で`require`すると、そのたびに本体を実行します。標準のLuaと違い、結果をキャッシュしません。
-  - `--module-sharing`を指定すると、複数箇所で`require`するモジュールのうち短くなるものは、本体を先頭の関数に一度だけ出力し、`require`の箇所から呼び出します。本体を実行する回数と順序は変わりません。
-- `-m` / `--require-wrapper`は、`require`の挙動を通常のLua 5.3にそろえます。
-  - 冒頭に`require`関数を定義し、モジュールはそこに展開されます。`require`するモジュールがなければ、この関数は出力しません。
-  - 結果は、通常のLuaと同じく`package.loaded`に保存します。`package`がない実行環境では、`package`も用意します。
-  - ファイルにまとめていないモジュールを実行時に`require`すると、元の`require`を呼び出します。元の`require`がない実行環境では、エラーになります。
+  - 同じモジュールを複数箇所で`require`すると、標準のLuaと違って結果をキャッシュせず、そのたびに本体を実行します。`--module-sharing`で本体の出力を一度にまとめられます（[詳細](DEVELOPMENT.md#複数箇所でrequireするモジュール)）。
+- `-m` / `--require-wrapper`は、`require`の挙動を通常のLua 5.3にそろえます（[詳細](DEVELOPMENT.md#-mのrequire関数)）。
 
 ## `--#`コメントの出力位置
 
-`--#`を含むコメント（`--[[# ... ]]`を含む）は、出力に残ります。
+`--#`を含むコメント（`--[[# ... ]]`を含む）は、出力に残ります。既定では、エントリのファイルの先頭にある`--#`コメントを出力の先頭に集めるため、元の位置から動くことがあります（[「先頭」の範囲](DEVELOPMENT.md#--コメントの出力位置)）。
 
-- 既定では、エントリのファイルの先頭にある`--#`コメントを、出力の先頭に集めます。`-m`を指定したときは、`require`関数の定義より前に置きます。
-  - 「先頭」とは、ファイルの先頭から、空行を挟まず途切れなく続くコメントの塊です。通常の`--`コメントが混ざっていても塊は続き、空行が1つでも入ればそこで終わります。塊に入らない`--#`コメントは、元の位置に出力します。
-  - 依存module（`require`や`dofile`で読み込むファイル）のコメントは、集めません。
-- `--no-hoist-preserved-comments`（設定ファイルでは`"hoist-preserved-comments": false`）を指定すると、すべてのコメントを元のファイルでの位置に近い場所へ出力します。
+`--no-hoist-preserved-comments`（設定ファイルでは`"hoist-preserved-comments": false`）を指定すると、すべてのコメントを元のファイルでの位置に近い場所へ出力します。
 
 ## コンパイル進捗
 
@@ -64,12 +59,14 @@ EmmyLuaの`class`／継承、`field`、`param`／`return`／`type`、`alias`／`
 
 また、最適化オプションとは別に、Luaの動作に仮定を置くことで圧縮強度を高める設定（**仮定モード**）があります。仮定モードは最適化オプションとは別のレイヤーの設定です。
 
+いくつかのスイッチと仮定モードは、実行環境を表す`runtime-profile`によって既定が変わります。`runtime-profile`は、コマンドでは`stormworks`が既定です。ライブラリAPIで省略した場合は`lua53`として扱います。
+
 ```console
 storm-lua-minify --function-optimizations --no-function-inlining script.lua
 storm-lua-minify --no-optimizations --local-renaming script.lua
 ```
 
-設定ファイルはコマンドと同じキーを使い、平坦に書きます。設定ファイルを使用する際は明示的に`--config`オプションで指定してください。
+設定ファイルはコマンドと同じキーを使い、平坦に書きます。設定ファイルを使用する際は明示的に`--config`オプションで指定してください。設定ファイルのひな形は`--init-stormworks`または`--init`で作れます（[設定ファイルを作る](#設定ファイルを作る)）。
 
 各オプションの優先度は、コマンド指定値(個別スイッチ) > コマンド指定値(機能グループ) > 設定ファイル指定値(個別スイッチ) > 設定ファイル指定値(機能グループ) > 既定値の順です。
 
@@ -86,95 +83,6 @@ storm-lua-minify --no-optimizations --local-renaming script.lua
 ```console
 storm-lua-minify --config storm-lua-minify.json --no-function-inlining script.lua
 ```
-
-#### 設定ファイルを作る
-
-`--init-stormworks`または`--init`を付けると、圧縮する代わりに、`storm-lua-minify.json`を作ります。
-
-```console
-storm-lua-minify --init-stormworks script.lua
-```
-
-| オプション          | 対象          | `runtime-profile` |
-| ------------------- | ------------- | ----------------- |
-| `--init-stormworks` | Stormworks    | `stormworks`      |
-| `--init`            | 通常のLua 5.3 | `lua53`           |
-
-作った設定ファイルでは`global-renaming`が有効です。`never-rename-globals`には、次の名前が順に入ります。
-
-1. `--init-stormworks`では、ゲームが使う名前（`onTick`、`onDraw`、`httpReply`、`g_savedata`など）。
-2. `script.lua`と`require`先で代入しているglobalの、残りの名前。
-
-このままでは、globalの名前は1つも変わりません。**2の中から、短くしてよい名前だけを消してください。**
-
-- `--init-stormworks`では、`never-rename-fields`に、Stormworks APIが使う主なfield名（`id`、`name`など）も入ります。`assume-closed-field-names`を有効にしたときだけ働きます。APIへ渡さないと分かっている名前は消せます。
-- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
-- ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
-- 同じ名前のファイルが既にあるときは、上書きせずにエラーになります。
-- あとから増やしたglobalは、設定ファイルに追加されません。別のプログラムからも使う名前なら、自分で一覧に加えてください。
-
-### Stormworksのproperty呼び出し
-
-`runtimeProfile: "stormworks"` では、グローバルの `property` に対する各メソッド呼び出しの前に物理改行を入れます。`requiredWhitespace: " "` でも、同じテーブル・引数リスト・入れ子の式にある呼び出しを別行に置きます。メソッド名によらず適用し、`property` の自動的なグローバル別名化・名前短縮も抑止します。同名のローカル変数や仮引数は対象外です。入力に既にある別名経由の呼び出しを `property.method(...)` へ変換する機能ではありません。テーブルの末尾カンマは強制しません。
-
-### 仮定モード
-
-`runtime-profile`の影響を受けます。`runtime-profile`は、コマンドでは`stormworks`が既定です。ライブラリAPIで省略した場合は`lua53`として扱います。
-
-これらの機能は実際のコードに対して、圧縮が強まる仮定を置く機能です。仮定が誤っているとコードの結果が変化することがあるため、注意してください。
-
-| 仮定                                  | 既定                             | 説明                                                                                                                                                                                                                                |
-| ------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `allow-introspection-changes`         | `lua53`: OFF<br>`stormworks`: ON | local名・生存期間、parameter、stack frameなどdebug APIから観測できる変更を許可します。<br>**現時点では`stormworks`プロファイルではOFFできません**                                                                                   |
-| `assume-annotations`                  | OFF                              | EmmyLuaアノテーションを最適化の変換根拠として信頼します                                                                                                                                                                             |
-| `assume-closed-field-names`           | OFF                              | プログラムが定義するfield名・method名は、外部から名前で参照されないと仮定し、名前単位で短縮します。`field-renaming`が有効なときだけ働き、通常のfield短縮の代わりに使われます。[詳細](#assume-closed-field-names名前単位のfield短縮) |
-| `allow-observable-table-read-changes` | OFF                              | テーブルから読み取ってlocal変数を初期化する処理について、テーブルへの書き込み前へ移動する候補を許可します。local変数の値がテーブルへの書き込み前の値に変わる可能性があります                                                        |
-
-#### `assume-closed-field-names`（名前単位のfield短縮）
-
-既定の`field-renaming`は、どのtableに届くかを一つずつ証明できたfieldだけを短縮します。クラスのインスタンスを引数・配列・fieldで受け渡すプログラムでは、証明できない参照が多く、短縮できるfieldが少なくなります。
-
-`--assume-closed-field-names`を指定すると、証明の代わりに名前単位で判断します。次の条件をすべて満たす名前を、全モジュールで同じ短い名前に置き換えます。
-
-- プログラムが定義している（`t.name = ...`、`{ name = ... }`、`function t.name()`、`function t:name()`のいずれかがある）
-- 外部の値を経由して読み書きされていない（下記）
-- 文字列としても現れない（`"name"`、`t["name"]`を含む）。実行時に文字列でfieldを引く表のキーを守るためです
-- 計算したキーで引く表（`handlers[name]`）の、識別子形式のキーではない。`local`変数かfieldに入れた表のconstructorとその後のfield代入を対象にします
-- `__`で始まる名前、Lua標準ライブラリの表から読む名前、文字列のメソッド名、`never-rename-fields`に指定した名前ではない
-- `--@storm export`／`--@storm keep-name`を付けた文に現れない
-- 短縮すると文字数が減る
-
-「外部の値」は、次のglobalを起点に、代入・引数・戻り値・`for`の変数・`table.insert`を通って届く値です。
-
-- プログラムが代入していないglobal（`server`、`property`など）。Lua標準のものは除きます
-- `never-rename-globals`か`--@storm export`、`--@storm keep-name`で保護したglobalのうち、関数以外を代入しているもの
-
-**セーブデータ（`g_savedata`）のように、プログラムが代入し、外部も読み書きするglobalは、必ず2つ目の方法で指定してください。** 指定しないと、中のfield名も短縮し、保存済みのデータを読めなくなります。`--init-stormworks`で作る設定ファイルでは、指定済みです。
-
-その値に対して読み書きしたfield名と、外部の関数へ渡したtable constructorのキーは短縮されません。追跡はテーブル本体を受け渡す場合に限ります（`dial.value`のように値を一つ取り出した結果は、field名を介した追跡に使いません）。関数の戻り値は、引数をそのまま返す場合と、外部の値を直接返す場合に追います。引数として渡す先は、呼び出し先を特定できる場合に追います。特定できない呼び出し（`obj:new(data)`のように受け手の型が分からない呼び出し）は、同じ名前の関数がプログラム内に1つだけのときに限って追い、2つ以上あれば追いません。
-
-```console
-storm-lua-minify --assume-closed-field-names --never-rename-global g_savedata --never-rename-field ui_id script.lua
-```
-
-```json
-{
-  "assume-closed-field-names": true,
-  "never-rename-globals": ["g_savedata"],
-  "never-rename-fields": ["ui_id"]
-}
-```
-
-この仮定が成り立たないと、コードの動作が変わります。次のような場合は、`never-rename-fields`か`--@storm keep-name`で保護してください。
-
-- セーブデータ（`g_savedata`）を、`g_savedata`を経由せずに別のtableへ読み出してから使う場合など、ツールが外部の値と判別できないfield名
-- 外部の値を、呼び出し先を特定できない呼び出し（同名の関数が複数ある`obj:new(data)`など）へ渡し、その中で読み書きするfield。追跡が届かないため、名前が自分のプログラムのfieldと重なるなら保護が必要です
-- 計算したキーで引く表を、引数や関数の戻り値として受け取っていて、`local`変数やfieldに入れた生成元と結びつけられない場合
-- 文字列を連結して組み立てたキー（`t["get_" .. kind]`）で引くfield
-- `load`や`_ENV`への文字列で参照するfield
-- `pairs`で走査した順序や、`json.stringify`・`tostring`で出力したfield名に依存する処理。短縮でfield名が変わり、走査順も変わりえます
-
-短縮されなかった名前と理由は、`collectOptimizationDiagnostics`の`whole-program-field-rename`診断（`reason`が`external-value`、`string-key`、`unowned-field`、`external-contract`、`keep-name`、`reserved-key`など）で確認できます。
 
 ### 個別スイッチ
 
@@ -210,23 +118,23 @@ storm-lua-minify --assume-closed-field-names --never-rename-global g_savedata --
 
 #### global名を短縮から保護する（※1）
 
-`global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。代入せずに読むだけのglobalは短くしません。
+`global-renaming`を有効にすると、プログラムのどこかで代入しているglobalの名前を短くします。ゲームが名前で呼び出す関数かどうかは判定しないので、`onTick`や`onDraw`も指定しなければ短くなり、ゲームから呼び出されなくなります。次の名前は、保護を指定してください。
 
-**ゲームが呼び出す`onTick`や`onDraw`も、指定しなければ短くなり、呼び出されなくなります。** 圧縮するときは、ゲームが使う名前かどうかを判定しません。次の名前は、必ず保護を指定してください。
+- ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）
+- ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）
+- このツールで圧縮しない別のプログラムからも使う名前
 
-- ゲームが名前で探して呼び出す関数（`onTick`、`onDraw`、`httpReply`など）。
-- ゲームやLuaが用意する名前のうち、プログラムの中でも代入しているもの（`g_savedata`など）。
-- このツールで圧縮しない別のプログラムからも使う名前。
+保護は、次のどれかで指定できます。
 
-`--init-stormworks`または`--init`を使うと、代入しているglobalの一覧から設定ファイルを作れます。自分で指定する場合、コマンドでは`--never-rename-global <保護名>`を、保護する名前の数だけ書きます。設定ファイルでは`never-rename-globals`に名前の配列を与えます。前述の`--@storm export`でも保護できます。
+- コマンドで、`--never-rename-global <保護名>`を保護する名前の数だけ書く
+- 設定ファイルの`never-rename-globals`に、名前の配列を与える
+- 代入の直前に、前述の`--@storm export`か`--@storm keep-name`を書く
 
 ```console
 storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-global onDraw script.lua
 ```
 
-指定しなくても守る名前は、`stormworks`での`property`だけです。ゲームがソースの文字を直接読み取るためです。
-
-`_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません。
+保護する名前を自分で書き出す代わりに、`--init-stormworks`または`--init`で設定ファイルを作ることもできます（[設定ファイルを作る](#設定ファイルを作る)）。短縮の対象にならないglobalは、[詳細](DEVELOPMENT.md#名前の割り当て)を参照してください。
 
 #### 存在しないtableを参照するとき（※2）
 
@@ -246,6 +154,44 @@ storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-g
 | `object-optimizations`     | `field-value-propagation`                                                                                                                                  |
 | `dead-code-optimizations`  | `unused-code-removal`, `unused-export-removal`                                                                                                             |
 | `unused-code-removal`      | `unused-local-removal`, `unused-function-removal`, `unused-field-initializer-removal`                                                                      |
+
+### 仮定モード
+
+これらの機能は実際のコードに対して、圧縮が強まる仮定を置く機能です。仮定が誤っているとコードの結果が変化することがあるため、注意してください。仮定モードは`runtime-profile`の影響を受けます。
+
+| 仮定                                  | 既定                             | 説明                                                                                                                                                                               |
+| ------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allow-introspection-changes`         | `lua53`: OFF<br>`stormworks`: ON | local名・生存期間、parameter、stack frameなどdebug APIから観測できる変更を許可します。<br>**現時点では`stormworks`プロファイルではOFFできません**                                  |
+| `assume-annotations`                  | OFF                              | EmmyLuaアノテーションを最適化の変換根拠として信頼します                                                                                                                            |
+| `assume-closed-field-names`           | OFF                              | プログラムが定義するfield名・method名は、外部から名前で参照されないと仮定し、名前単位で短縮します。`field-renaming`が有効なときだけ働き、通常のfield短縮の代わりに使われます（※3） |
+| `allow-observable-table-read-changes` | OFF                              | テーブルから読み取ってlocal変数を初期化する処理について、テーブルへの書き込み前へ移動する候補を許可します。local変数の値がテーブルへの書き込み前の値に変わる可能性があります       |
+
+#### `assume-closed-field-names`とセーブデータ（※3）
+
+`assume-closed-field-names`を有効にするときは、セーブデータ（`g_savedata`）を`never-rename-globals`か`--@storm export`、`--@storm keep-name`で保護してください。保護しないと中のfield名も短縮し、保存済みのデータを読めなくなるので注意してください。`--init-stormworks`で作る設定ファイルでは、保護済みです。
+
+ほかにも、文字列を連結して作ったキーでfieldを引く場合など、保護が必要な書き方があります。短縮する名前の条件と、保護が必要な場合の一覧は[詳細](DEVELOPMENT.md#名前単位のfield短縮assume-closed-field-names)を参照してください。
+
+## 設定ファイルを作る
+
+`--init-stormworks`または`--init`を付けると、圧縮する代わりに`storm-lua-minify.json`を作ります。
+
+```console
+storm-lua-minify --init-stormworks script.lua
+```
+
+| オプション          | 対象          | `runtime-profile` |
+| ------------------- | ------------- | ----------------- |
+| `--init-stormworks` | Stormworks    | `stormworks`      |
+| `--init`            | 通常のLua 5.3 | `lua53`           |
+
+作った設定ファイルでは`global-renaming`が有効ですが、`script.lua`と`require`先で代入しているglobalもすべて`never-rename-globals`に入るので、このままではglobalの名前は1つも変わりません。一覧から、短くしてよい名前だけを消してください。あとから増やしたglobalは、設定ファイルに追加されません。
+
+書き込まれる内容とファイル名の変え方は[詳細](DEVELOPMENT.md#設定ファイルのひな形)を参照してください。
+
+## Stormworksのproperty呼び出し
+
+`runtime-profile`が`stormworks`のときは、グローバルの`property`に対するメソッド呼び出しを、1行に1つずつ出力します（[詳細](DEVELOPMENT.md#stormworksのproperty呼び出し)）。
 
 ## Source Map
 
@@ -268,6 +214,4 @@ storm-lua-minify --global-renaming --never-rename-global onTick --never-rename-g
 
 # 開発者向けガイド
 
-開発環境の構築、テスト構成、最適化を追加するときの判断基準、`scripts/`の調査・検証コマンドについては[開発者向けガイド](DEVELOPMENT.md)を参照してください。
-
-ライブラリAPIの`collectOptimizationDiagnostics: true`では、探索上限を`specialization-variant-limit`／`specialization-site-limit`、Luaの実行資源制限を`runtime-resource-limit`で区別します（旧`resource-budget`は廃止）。cost gateの例外は任意の`failure`に種類と共同trial／ablationの段階を記録します。診断は既定offで、生成コード・Source Mapに影響しません。詳細は[開発ガイド](DEVELOPMENT.md#optimizer-diagnostics)を参照してください。
+開発環境の構築、テスト構成、最適化を追加するときの判断基準、`scripts/`の調査・検証コマンドについては[開発者向けガイド](DEVELOPMENT.md)を参照してください。ライブラリAPIで最適化の診断を出す方法は、その中の[baselineとtrial](DEVELOPMENT.md#baselineとtrial)にあります。
