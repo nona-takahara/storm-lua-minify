@@ -87,9 +87,91 @@ npmへの公開は、`.github/workflows/publish.yml`が行います。以下の�
 
 最終cost gateの対象となる変換は、個別のbaseline／trialを直積にせず、一つの共同trialとして最終Rename／Printまで評価します。その後、最終出力に近い変換から順に一つずつ無効化し、UTF-8 byte数が厳密に短くなる無効化だけを採用します。単独では効果が見えない変換も共同trialには含まれるため、function specializationとfield cleanupのような相乗効果を評価できます。
 
-対象gateがN個なら、評価する`Minifier`はall-off baseline、共同trial、各gateを一度ずつ外す候補の最大N+2個です。任意の変換間相互作用を認めながら全組合せの厳密な最小を求めるには2^N評価が必要になるため、ここでは最終出力側からの決定論的な単調削除経路上で最小の候補を選びます。最後にall-off baselineと比較し、厳密に短い候補だけを採用します。同長、増加、共同trial失敗の場合は、AST、Resolve、SourceMetadata、Source Mapを共有していないbaselineへ戻ります。
+対象の変換と、それぞれが有効になる条件・始まる段階・無効化する順序は、`src/costGates.ts`の表にまとめています。新しい変換を最終cost gateの対象にするときは、この表へ1行加え、変換の入口で`gateOpen`を確認します。
+
+対象gateがN個なら、評価する`Minifier`はall-off baseline、共同trial、各gateを一度ずつ外す候補の最大N+2個です。何も書き換えなかったと記録されたgate（`effectiveGates`に無いもの）は、外しても出力が同じなので評価を省きます。任意の変換間相互作用を認めながら全組合せの厳密な最小を求めるには2^N評価が必要になるため、ここでは最終出力側からの決定論的な単調削除経路上で最小の候補を選びます。最後にall-off baselineと比較し、厳密に短い候補だけを採用します。同長、増加、共同trial失敗の場合は、AST、Resolve、SourceMetadata、Source Mapを共有していないbaselineへ戻ります。
 
 ライブラリAPIで`collectOptimizationDiagnostics: true`を指定すると、`Minifier.optimizationDiagnostics`からruntime、module、pass別の候補採否、依存DAG上の拒否理由、gate別の最終採否、共同trial全体の`optimizer-final-cost`判断を取得できます。候補発見の診断は共同trialから、公開されるASTと解析stateは実際に選んだ候補から取得します。共同trial全体のbyte差は`optimizer-final-cost`だけに記録し、gateごとに重複計上しません。診断は既定offで、on／offによって生成コードとSource Mapは変化しません。`selectTransactionalMinifierVariant`は、任意のmode同士を同じ条件で比較する調査用APIです。
+
+### 名前の割り当て
+
+local、label、内部用のglobalの新しい名前は、ほかの変換がすべて終わった後に、全モジュールをまとめて決めます（`src/renamer.ts`）。
+
+2つの変数に同じ名前を付けてよいかは、Luaの見え方の規則だけで決めます。変数Aを参照する場所で、Aより後に宣言した変数Bが見えているなら、同じ名前にはできません。それ以外は同じ名前にできます。`src/programWalk.ts`が、出力と同じ順序と入れ子で全モジュールをたどり、この関係を集めます。`require`などの展開方法を変えるときは、`src/ast2lua.ts`とこのファイルを一緒に変えてください。割り当てた後には、出力の各参照が元の変数へ届くことをもう一度たどって確かめ、違えば例外にします。
+
+`global-renaming`で短くするのは、プログラムのどこかで代入しているglobalだけです。代入せずに読むだけのglobalは短くしません。保護を指定しなくても、`stormworks`では`property`を短くしません。ゲームがソースの文字を直接読み取るためです。`_ENV`、`_G`、`load`などを使うプログラムでは、globalを文字列で参照しているかもしれないので、globalの名前をまったく変えません（`src/globalRename.ts`）。
+
+### 別名
+
+よく使うglobal、APIの関数、リテラルには、プログラムの先頭で別名を付けます（`src/aliases.ts`）。ASTは書き換えません。どの式の位置に別名を出力するかを対応表として持ち、`src/programWalk.ts`と`src/ast2lua.ts`が参照します。
+
+別名を増やすと1文字の名前が足りなくなり、ほかの変数が長くなることがあります。そこで、別名の選び方を4通り試し、それぞれ全変数の名前まで決めてから、合計がいちばん短いものを選びます。
+
+対象は、globalの名前の一覧ではなく、プログラムの中での使い方で決めます。代入しているglobalと、値をほかの変数へ渡したり中身へ代入したりしているtableを除きます。tableが実行環境にあるかどうかは調べません。
+
+### Stormworksのproperty呼び出し
+
+`runtimeProfile: "stormworks"` では、グローバルの `property` に対するメソッド呼び出しを、1行に1つずつ出力します。
+
+- 呼び出しの前に改行を入れます。`requiredWhitespace: " "` でも、同じテーブル・引数リスト・入れ子の式にある呼び出しを別の行に置きます。
+- メソッド名によらず適用します。
+- `property`には、自動で付けるglobalの別名も、名前の短縮も行いません。
+- 同じ名前のローカル変数や仮引数は対象外です。
+- 入力で別名を経由して呼び出している箇所を、`property.method(...)`の形へ戻す機能はありません。
+- テーブルの末尾カンマは強制しません。
+
+### localのインライン展開と、冗長な構文の除去
+
+使われないコードを消した後に、`src/simplifyBlocks.ts`と`src/inlineLocals.ts`が、文と変数の数を減らします。結果でほかの最適化が進むことがあるので、変わらなくなるまで繰り返します。
+
+localをインライン展開すると、式の評価順序が変わります。そこで`src/evaluationOrder.ts`が、式を評価したときに起こることを、「変わりうる変数やテーブルを読む」「失敗しうる」「書き換えや外から見える動作をする」の組み合わせで表します。順序を入れ替えても互いに影響しない組だけを移します。計算やテーブルの読み取りからプログラムの関数が呼ばれることは、`setmetatable`を使わないプログラムでは起こらないものとして扱います。
+
+`local f=require("m")`で、展開したモジュールが`return M`で終わるときは、`f`と`M`を同じ変数とみなし、`local f=M`を出力しません。この対応は`LinkedProgram.sameVariables`が持ちます。
+
+### 関数のインライン展開
+
+式を1つ返すだけの関数は`src/inlineExpressionFunctions.ts`、文を含む関数は`src/functionRewrites.ts`が扱います。前者は実引数を本体の中へ直接展開するので、評価順序を上の方法で確かめます。後者は実引数をlocalで受け取るため、1か所からだけ呼ぶ関数に限ります。
+
+何度も呼ぶ関数は、関数の特殊化が終わった後に、短くなると見積もれるものだけをインライン展開します。見積もりは名前の短縮前に行うので、最終的に短くなったかどうかは`repeatedInline`のcost gateで確かめます。
+
+### `-m`の`require`関数
+
+`src/requireWrapper.ts`が、Luaで書いたひな形から`require`関数を作ります。Lua 5.3の`require`と見分けが付かないことを目標にします。`require`するモジュールがなければ、この関数は出力しません。結果は`package.loaded`に保存し、`package`がない実行環境では`package`も用意します。ファイルにまとめていないモジュールを実行時に`require`すると、元の`require`を呼び出します。元の`require`がない実行環境ではエラーになります。
+
+`require`、`package.loaded`、モジュール名は、圧縮したコードの外からも見えるので、短くなるとしても変えません。内部の変数はlocalにし、プログラムのグローバル変数を隠さない名前を割り当てます。
+
+次の2点は、本物と異なります。
+
+- まとめたモジュールは、`package.preload`に同じ名前の登録があっても、まとめた本体を使います。`package.loaded`への登録は優先します。
+- モジュールに渡す`...`は、モジュール名だけです。2つ目の値（ファイルのパス）は渡しません。
+
+### 複数箇所で`require`するモジュール
+
+`-m`を使わないとき、2か所以上で`require`するモジュールのうち、出力が短くなるものは、本体を先頭のlocal関数に一度だけ置けます（`src/sharedModules.ts`）。既定では行わず、`module-sharing`を有効にしたときだけ行います。読み込む場所では、その関数を呼びます。結果は使い回さず、展開したときと同じく毎回実行します。ファイル全体への`...`を使うモジュールは、関数で包むと意味が変わるので対象にしません。
+
+ASTは書き換えず、`LinkedProgram.sharedModules`として`src/programWalk.ts`と`src/ast2lua.ts`が参照します。
+
+### `--#`コメントの出力位置
+
+既定では、エントリのファイルの先頭にある`--#`コメントを、出力の先頭に集めます。`-m`を指定したときは、`require`関数の定義より前に置きます。
+
+- ここでの「先頭」は、ファイルの先頭から空行を挟まずに続くコメントの塊のことです。通常の`--`コメントが混ざっていても塊は続き、空行が1つでも入るとそこで終わります。
+- 塊に入らない`--#`コメントは、元の位置に出力します。
+- `require`や`dofile`で読み込むファイルのコメントは集めません。
+
+### 設定ファイルのひな形
+
+`--init`と`--init-stormworks`が作る設定ファイルは、`src/profiles`のJSONをひな形にします。形は設定ファイルと同じです。ゲームが使う名前など、実行環境に固有の設定はコードに書かず、このJSONに置きます。ゲームの更新でコールバックが増えたときも、`stormworks.json`の`never-rename-globals`に加えます。APIが使うfield名は、`never-rename-fields`に加えます。
+
+作った設定ファイルでは`global-renaming`が有効で、`never-rename-globals`には次の名前が順に入ります。
+
+1. `--init-stormworks`では、ひな形にあるゲームが使う名前（`onTick`、`onDraw`、`httpReply`、`g_savedata`など）
+2. `script.lua`と`require`先で代入しているglobalの、残りの名前
+
+- `--init-stormworks`では、`never-rename-fields`に、Stormworks APIが使う主なfield名（`id`、`name`など）も入ります。これは`assume-closed-field-names`を有効にしたときだけ働きます。APIへ渡さないと分かっている名前は、利用者が消せます。
+- 一緒に指定したオプションも設定ファイルに書きます。たとえば`--init-stormworks -m script.lua`では、`"require-wrapper": true`が入ります。
+- ファイル名を変えるときは、`--config <ファイル名>`を一緒に指定します。
+- 同じ名前のファイルが既にあるときは、上書きせずにエラーにします。
 
 ### オプションを切り離す判断基準
 
@@ -102,26 +184,77 @@ npmへの公開は、`.github/workflows/publish.yml`が行います。以下の�
 
 現在の末端スイッチは、この基準で次のように分けています。
 
-| 変換単位                                                            | 主な境界                                                                                                                                 |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `local-renaming`, `global-renaming`, `field-renaming`               | local、global、fieldでは名前を外部から観測する経路が異なる。globalとfieldはリンクされた全モジュールを調べる                              |
-| `local-name-reuse`                                                  | 名前を短くすることとは別に、異なる生存期間で同じ名前を再利用する。debug introspectionからの観測条件を持つ                                |
-| `global-aliasing`                                                   | global名自体の変更ではなく、localへの読取りを追加する。alias宣言を後続の文結合より先に実行する                                           |
-| `local-declaration-merging`                                         | 隣接宣言を一つの並列代入へ変える。初期化式の評価順と束縛前参照を保存できる候補に限る                                                     |
-| `local-declaration-hoisting`                                        | 離れた宣言を移動するため、localの生存期間と文の実行順を変え得る                                                                          |
-| `table-read-merging`                                                | table readをwriteの前後で移動し得る。値の観測可能性は`allow-observable-table-read-changes`で別に許可する                                 |
-| `field-sensitive-table-effects`                                     | 変換の有無ではなく、table全体かstatic field単位かというwrite影響範囲の精度を選ぶ                                                         |
-| `constant-expression-evaluation`                                    | リテラルだけの演算を先に計算する。metamethodや暗黙の文字列数値変換を伴う式は対象にせず、実行順を変えても新しい効果が生じない範囲に閉じる |
-| `local-constant-propagation`                                        | 定数式の計算とは別に、local宣言を参照先へ伝搬する。宣言の削除やdebugからの観測が異なる                                                   |
-| `interprocedural-constant-propagation`                              | 関数要約を介してモジュール内外へ定数を伝えるため、局所伝搬と分ける                                                                       |
-| `parameter-pruning`, `function-inlining`, `function-specialization` | 引数評価を残してparameterだけ減らす、呼出しを本体へ置換する、複数呼出しを集約して専用化する、という実行構造の違いで分ける                |
-| `field-value-propagation`                                           | 全モジュールのconstructorとescapeを解析し、安定したfield readを値へ置換する                                                              |
-| `unused-local-removal`, `unused-function-removal`                   | 同じ未使用解析を使っても、値宣言とfunction宣言では削除対象・観測経路が異なる                                                             |
-| `unused-field-initializer-removal`, `unused-export-removal`         | 前者はconstructor field、後者はentryから到達不能なexportを全プログラム解析で削除する。initializerの効果は残す                            |
+| 変換単位                                                            | 主な境界                                                                                                                                                                              |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local-renaming`, `global-renaming`, `field-renaming`               | local、global、fieldでは名前を外部から観測する経路が異なる。名前はリンクされた全モジュールをまとめて決める                                                                            |
+| `local-name-reuse`                                                  | 名前を短くすることとは別に、異なる生存期間で同じ名前を再利用する。debug introspectionからの観測条件を持つ                                                                             |
+| `global-aliasing`, `member-aliasing`, `literal-aliasing`            | 名前や値の変更ではなく、先頭のlocalへの読取りを追加する。globalは外から差し替わる可能性、memberはtableの中身の書き換え、literalは値だけなので何も観測しない、と条件が異なる           |
+| `local-declaration-merging`                                         | 隣接宣言を一つの並列代入へ変える。初期化式の評価順と束縛前参照を保存できる候補に限る                                                                                                  |
+| `local-declaration-hoisting`                                        | 離れた宣言を移動するため、localの生存期間と文の実行順を変え得る                                                                                                                       |
+| `table-read-merging`                                                | table readをwriteの前後で移動し得る。値の観測可能性は`allow-observable-table-read-changes`で別に許可する                                                                              |
+| `field-sensitive-table-effects`                                     | 変換の有無ではなく、table全体かstatic field単位かというwrite影響範囲の精度を選ぶ                                                                                                      |
+| `local-inlining`                                                    | localを消して、式を評価する位置を次の文の中へ動かす。debugからの観測が変わるので、`local-name-reuse`と同じ条件を持つ                                                                  |
+| `block-simplification`                                              | 実行されない文と、囲む必要のないblockを消す。localのあるblockを外すと見える範囲が広がるため、名前を付け直せるときに限る                                                               |
+| `constant-expression-evaluation`                                    | リテラルだけの演算を先に計算する。計算結果が元の式より長くなる式（`1/3`など）、metamethodや暗黙の文字列数値変換を伴う式は対象にせず、実行順を変えても新しい効果が生じない範囲に閉じる |
+| `local-constant-propagation`                                        | 定数式の計算とは別に、local宣言を参照先へ伝搬する。宣言の削除やdebugからの観測が異なる                                                                                                |
+| `interprocedural-constant-propagation`                              | 関数要約を介してモジュール内外へ定数を伝えるため、局所伝搬と分ける                                                                                                                    |
+| `parameter-pruning`, `function-inlining`, `function-specialization` | 引数評価を残してparameterだけ減らす、呼出しを本体へ置換する、複数呼出しを集約して専用化する、という実行構造の違いで分ける                                                             |
+| `module-sharing`                                                    | 同じモジュールの本体を複製する代わりに、関数の呼び出しにする。展開の形だけを変え、実行する回数と順序は変えない                                                                        |
+| `field-value-propagation`                                           | 全モジュールのconstructorとescapeを解析し、安定したfield readを値へ置換する                                                                                                           |
+| `unused-local-removal`, `unused-function-removal`                   | 同じ未使用解析を使っても、値宣言とfunction宣言では削除対象・観測経路が異なる                                                                                                          |
+| `unused-field-initializer-removal`, `unused-export-removal`         | 前者はconstructor field、後者はentryから到達不能なexportを全プログラム解析で削除する。initializerの効果は残す                                                                         |
 
 `assume-closed-field-names`は変換単位ではなく仮定です。`field-renaming`が実行する短縮は同じで、どのfieldを短縮してよいかの判断を、tableの同一性の証明（`wholeProgramFieldRenames.ts`）から「プログラムが定義する名前は外部から名前で参照されない」という仮定に基づく名前単位の判断（`wholeProgramFieldNames.ts`）へ替えます。証明できない参照を仮定へ移すので、仮定モードの層に置き、既定では有効にしません。名前単位の判断が拒否した理由は、証明版と同じ`whole-program-field-rename`診断に出ます。
 
 新しい変換を追加するときは、まず既存の末端スイッチと上記の境界が一致するかを確認します。一致する場合はその変換単位へ挿入し、異なる仮定や観測経路を持つ場合は新しい末端スイッチを作ります。単に同じファイルへ実装されていることは、スイッチをまとめる理由にしません。
+
+### 名前単位のfield短縮（`assume-closed-field-names`）
+
+既定の`field-renaming`は、あるfieldがどのtableに属するかを一つずつ証明できたときだけ、そのfieldを短縮します。クラスのインスタンスを引数・配列・fieldで受け渡すプログラムでは、証明できない参照が多く、短縮できるfieldが少なくなります。`assume-closed-field-names`は、証明の代わりに名前単位で判断し、次の条件をすべて満たす名前を、全モジュールで同じ短い名前に置き換えます。
+
+- プログラムが定義している（`t.name = ...`、`{ name = ... }`、`function t.name()`、`function t:name()`のいずれかがある）
+- 外部の値を経由して読み書きされていない（後述）
+- 文字列としても現れない（`"name"`、`t["name"]`を含む）。実行時に文字列でfieldを引く表のキーを守るためです
+- 計算したキーで引く表（`handlers[name]`）の、識別子形式のキーではない。`local`変数かfieldに入れた表のconstructorとその後のfield代入を対象にします
+- `__`で始まる名前、Lua標準ライブラリの表から読む名前、文字列のメソッド名、`never-rename-fields`に指定した名前ではない
+- `--@storm export`／`--@storm keep-name`を付けた文に現れない
+- 短縮すると文字数が減る
+
+```console
+storm-lua-minify --assume-closed-field-names --never-rename-global g_savedata --never-rename-field ui_id script.lua
+```
+
+```json
+{
+  "assume-closed-field-names": true,
+  "never-rename-globals": ["g_savedata"],
+  "never-rename-fields": ["ui_id"]
+}
+```
+
+「外部の値」は、次のglobalを起点に、代入・引数・戻り値・`for`の変数・`table.insert`を通って届く値です。
+
+- プログラムが代入していないglobal（`server`、`property`など）。Lua標準のものは除きます
+- `never-rename-globals`か`--@storm export`、`--@storm keep-name`で保護したglobalのうち、関数以外を代入しているもの
+
+外部の値に対して読み書きしたfield名と、外部の関数へ渡したtable constructorのキーは短縮しません。追跡の範囲は次の通りです。
+
+- テーブル本体を受け渡す場合に限ります。`dial.value`のように値を一つ取り出した結果は、field名を介した追跡に使いません。
+- 関数の戻り値は、引数をそのまま返す場合と、外部の値を直接返す場合に追います。
+- 引数として渡す先は、呼び出し先を特定できる場合に追います。特定できない呼び出し（`obj:new(data)`のように受け手の型が分からない呼び出し）は、同じ名前の関数がプログラム内に1つだけのときに限って追い、2つ以上あれば追いません。
+
+セーブデータ（`g_savedata`）のように、プログラムが代入し、外部も読み書きするglobalは、上の2つ目の方法で保護する必要があります。保護しないと中のfield名も短縮し、保存済みのデータを読めなくなります。`--init-stormworks`で作る設定ファイルでは、保護済みです。
+
+この仮定が成り立たないと、コードの動作が変わります。次のような場合は、`never-rename-fields`か`--@storm keep-name`で保護します。
+
+- セーブデータを、`g_savedata`を経由せずに別のtableへ読み出してから使う場合など、ツールが外部の値と判別できないfield名
+- 外部の値を、呼び出し先を特定できない呼び出し（同名の関数が複数ある`obj:new(data)`など）へ渡し、その中で読み書きするfield。追跡が届かないため、名前が自分のプログラムのfieldと重なるなら保護が必要です
+- 計算したキーで引く表を、引数や関数の戻り値として受け取っていて、`local`変数やfieldに入れた生成元と結びつけられない場合
+- 文字列を連結して組み立てたキー（`t["get_" .. kind]`）で引くfield
+- `load`や`_ENV`への文字列で参照するfield
+- `pairs`で走査した順序や、`json.stringify`・`tostring`で出力したfield名に依存する処理。短縮でfield名が変わり、走査順も変わりえます
+
+短縮されなかった名前と理由は、`collectOptimizationDiagnostics`の`whole-program-field-rename`診断（`reason`が`external-value`、`string-key`、`unowned-field`、`external-contract`、`keep-name`、`reserved-key`など）で確認できます。動作の比較には[`verify:closed-field-names`](#assume-closed-field-namesの動作確認)を使います。
 
 ### コンパイル進捗の調整
 
@@ -302,16 +435,16 @@ optimizerのread snapshotは、モジュールごとの`PassOrchestrator`が管�
 
 ### 最終cost候補のsnapshot再利用
 
-`Minifier`のcost gateは、従来と同じbaseline・共同trial・consumerからproducerへの削除順、同点の扱い、最終UTF-8 byte比較を使います。候補数や探索範囲は変更しません。キャッシュは1回の候補選択だけで生存し、runtime・仮定・解析policyを含む同じ解決済み設定と入力を使います。
+`Minifier`のcost gateは、従来と同じbaseline・共同trial・consumerからproducerへの削除順、同点の扱い、最終UTF-8 byte比較を使います。キャッシュは1回の候補選択だけで生存し、runtime・仮定・解析policyを含む同じ解決済み設定と入力を使います。
 
 再利用境界は次のとおりです。
 
-| 境界                                                     | キー・所有権                                                                                                                                                                   |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| link完了                                                 | 入力が同じため一度だけ構築します。変換前に全moduleのAST・コメント所有情報を複製し、Resolveを作り直します。                                                                     |
-| 関数変換・field・fold・export DCE・local DCE・再訪の完了 | function rewrite・specialization・field fact・export DCEの4設定をキーにします。後続のproducerが候補を作る可能性があるため、この段階の途中で「候補なし」を確定しません。        |
-| global名計画・alias・scheduler・最終全体解析の完了       | 上記4設定とscheduler設定をキーにします。変換前には全moduleを複製します。以降はASTを変更せず、同じsnapshot上のResolve・Rename結果・全体解析をfield rename候補間で読み取ります。 |
-| 最終出力                                                 | 最終field rename計画が空なら同じsnapshotの出力を再利用します。すべてのproducerとschedulerが終了した後で判定します。非空の計画は通常どおり最終出力を生成・比較します。          |
+| 境界                                                     | キー・所有権                                                                                                                                                                                    |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| link完了                                                 | 入力が同じため一度だけ構築します。変換前に全moduleのAST・コメント所有情報を複製し、Resolveを作り直します。                                                                                      |
+| 関数変換・field・fold・export DCE・local DCE・再訪の完了 | `costGates`で段階が`optimize`のgateの設定をキーにします。後続のproducerが候補を作る可能性があるため、この段階の途中で「候補なし」を確定しません。                                               |
+| global名計画・alias・scheduler・最終全体解析の完了       | さらに段階が`transform`のgateの設定を加えてキーにします。変換前には全moduleを複製します。以降はASTを変更せず、同じsnapshot上のResolve・Rename結果・全体解析をfield rename候補間で読み取ります。 |
+| 最終出力                                                 | 最終field rename計画が空なら同じsnapshotの出力を再利用します。すべてのproducerとschedulerが終了した後で判定します。非空の計画は通常どおり最終出力を生成・比較します。                           |
 
 複製先へ解析を流用しません。`SourceMetadata.fork`は変換で移動したコメント・annotation・削除済み宣言と識別子の所有対応も複製します。位置からの再付着ではありません。specialization履歴とfunction originの対応は複製しません。複製境界は、全producerの開始前と固定点完了後に限るためです。後者の境界より先へ関数変換を追加する場合は、この前提も変更する必要があります。失敗した段階はキャッシュへ公開しません。
 
@@ -324,17 +457,6 @@ pnpm run verify:cost-snapshots -- "$BASELINE_DIST" "$EXTERNAL_ENTRY"
 ```
 
 スクリプトは既存fixtureを3設定・診断on/offで比較し、選択されたコード・Source Map・診断と、選択過程で評価した全候補のmask・byte数・失敗有無の一致を検証します。合成100 local入力と任意の実入力では、同じNodeプロセスで旧→新、新→旧を交互に5対測定し、解析等の呼び出し回数が決定論的に減ることも確認します。経過時間は保証値ではありません。依存をinstallせず実行する場合は、ビルド後に`node scripts/verify-cost-snapshots.cjs "$BASELINE_DIST" "$EXTERNAL_ENTRY"`を使えます。
-
-### 干渉グラフの同値性と性能
-
-```console
-pnpm exec vitest run test/interference.test.ts
-pnpm run verify:interference -- path/to/baseline/dist [path/to/main.lua ...]
-```
-
-単体テストでは、既存の全Lua fixtureと合成入力について、生存点由来の辺集合と完成した干渉グラフを従来のclique方式・bitset方式・自動選択で比較します。local名の再利用の有無と、一部symbolを短縮対象から除く場合も検証します。
-
-比較スクリプトには、変更前のリビジョンを別ディレクトリでビルドした`dist`を渡します。そのビルドからも依存を解決できる必要があります。通常の候補選択でfixtureのコード・Source Map・診断の一致を確認し、小さいfixture・合成入力・任意の追加entryを同じNodeプロセスでウォームアップ後に5対測定します。各対で先に実行するリビジョンを交互に変え、各対の平均時間とその中央値をJSONで表示します。小さいfixtureは各対10回ずつ実行し、その他は各対1回です。合成入力は1候補固定で測り、100 localでは通常の候補選択も測ります。400同時生存localはLuaの200 local制限を超えるストレス入力であり、実用入力の性能保証には使用しません。測定値は環境に依存するため、自動テストに時間の合否条件は設けていません。
 
 ### 文依存の遅延照会の比較
 

@@ -8,6 +8,7 @@ import { executeLua } from "./lib/luaExecution";
 function minifyExpression(exprSource: string): string {
   return minifyTemporaryLuaSource(`return ${exprSource}\n`, {
     requireWrapper: false,
+    constantOptimizations: false,
   }).code;
 }
 
@@ -38,7 +39,7 @@ describe("expression precedence in minified output", () => {
       label: "bitwise-precedence",
       fixture: "bitwise-precedence",
       // Keep the assertions focused on operators rather than renamed globals.
-      mode: { requireWrapper: false, globalAliasing: false },
+      mode: { requireWrapper: false, identifierOptimizations: false },
     });
 
     // `&` binds more tightly than `|`, so only the second form needs parentheses.
@@ -54,7 +55,7 @@ describe("expression precedence in minified output", () => {
   });
 
   test("keeps concatenation parenthesized under higher-precedence operators", () => {
-    assert.match(minifyExpression("0.5 % (2 .. 16)"), /0\.5%\(2[ \n]\.\.16\)/);
+    assert.match(minifyExpression("0.5 % (2 .. 16)"), /\.5%\(2[ \n]\.\.16\)/);
     assert.match(minifyExpression("(1 .. 2) + 3"), /\(1[ \n]\.\.2\)\+3/);
     assert.match(minifyExpression("-(1 .. 2)"), /-\(1[ \n]\.\.2\)/);
     assert.match(minifyExpression("#(1 .. 2)"), /#\(1[ \n]\.\.2\)/);

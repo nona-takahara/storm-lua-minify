@@ -6,7 +6,14 @@ export interface MinifiedOutput {
   map: string;
 }
 
-export type SourceMappingUrlStyle = "legacy" | "line" | "strict";
+export const SOURCE_MAPPING_URL_STYLES = [
+  "legacy",
+  "line",
+  "strict",
+  "none",
+] as const;
+
+export type SourceMappingUrlStyle = (typeof SOURCE_MAPPING_URL_STYLES)[number];
 
 export interface BuildMinifiedOutputOptions {
   /**
@@ -34,6 +41,7 @@ export interface BuildMinifiedOutputOptions {
    *   "strict"を選択した場合、出力ファイルの最終行は有効なLua文ではなくなる
    *   （luaparseで再パースするとエラーになる）。この制約はLuaの言語仕様上
    *   回避不能であることを確認済み。
+   * - "none": アノテーションを出力しない。Source Mapのファイルは変わらず作る。
    */
   sourceMappingUrlStyle?: SourceMappingUrlStyle;
 }
@@ -57,7 +65,7 @@ export function buildMinifiedOutput(
     sourceNode.add("\n--[[\n" + marker + "\n]]");
   } else if (style === "line") {
     sourceNode.add("\n-- " + marker + "\n");
-  } else {
+  } else if (style === "strict") {
     sourceNode.add("\n" + marker + "\n");
   }
 

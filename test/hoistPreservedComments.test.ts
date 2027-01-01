@@ -3,7 +3,10 @@ import { SourceMapConsumer } from "source-map";
 import { describe, expect, test } from "vitest";
 import { createCliProgram } from "../src/cliOptions";
 import { parseConfiguration } from "../src/config";
-import { minifyTemporaryLuaProject } from "./lib/minifierHarness";
+import {
+  minifyTemporaryLuaProject,
+  minifyTemporaryLuaSource,
+} from "./lib/minifierHarness";
 
 const files = {
   "dependency.lua": `--# dependency header
@@ -36,7 +39,7 @@ describe("hoisting preserved comments from the head of the entry file", () => {
     expect(code.startsWith(head.join("\n") + "\n")).toBe(true);
     // コメント、require関数の定義、本文の順に並ぶ
     expect(code.slice(head.join("\n").length + 1)).toMatch(
-      /^function\s+require\(/,
+      /^package=package\s/,
     );
     // 移すのはエントリのファイルの先頭の塊だけで、残りは元の場所に残る
     expect(commentLines(code)).toEqual([
@@ -48,12 +51,20 @@ describe("hoisting preserved comments from the head of the entry file", () => {
       "--# after module",
     ]);
     expect(code.indexOf("--# dependency header")).toBeGreaterThan(
-      code.indexOf("package.loaded"),
+      code.indexOf("package=package"),
     );
     expect(code.indexOf("--# separated by a blank line")).toBeGreaterThan(
-      code.indexOf("package.loaded"),
+      code.indexOf("package=package"),
     );
     expect(() => Parser.parse(code, { luaVersion: "5.3" })).not.toThrow();
+  });
+
+  test("keeps a comment whose statement is removed", () => {
+    const { code } = minifyTemporaryLuaSource(
+      "--# license\nlocal width=9\nprint(width)\n--# note\nlocal unused=3 --# end",
+      { runtimeProfile: "stormworks" },
+    );
+    expect(code).toBe("--# license\nprint(9)\n--# note\n--# end");
   });
 
   test("ends the run at a blank line", () => {
@@ -70,9 +81,11 @@ print(d)
       },
       mode,
     );
-    expect(code.startsWith("--# first\n--# second\nfunction")).toBe(true);
+    expect(code.startsWith("--# first\n--# second\npackage=package")).toBe(
+      true,
+    );
     expect(code.indexOf("--# third")).toBeGreaterThan(
-      code.indexOf("package.loaded"),
+      code.indexOf("package=package"),
     );
   });
 
@@ -89,9 +102,9 @@ print(d)
       },
       mode,
     );
-    expect(code.startsWith("--# kept in the run\nfunction")).toBe(true);
+    expect(code.startsWith("--# kept in the run\npackage=package")).toBe(true);
     expect(code.indexOf("--# later")).toBeGreaterThan(
-      code.indexOf("package.loaded"),
+      code.indexOf("package=package"),
     );
   });
 
@@ -103,7 +116,7 @@ print(d)
       },
       mode,
     );
-    expect(code.startsWith("--# header\nfunction")).toBe(true);
+    expect(code.startsWith("--# header\npackage=package")).toBe(true);
   });
 
   test("maps a hoisted comment back to where it was written", async () => {
@@ -125,7 +138,7 @@ print(d)
 
     expect(code.startsWith("--#")).toBe(false);
     expect(code.indexOf("--# entry header")).toBeGreaterThan(
-      code.indexOf("package.loaded"),
+      code.indexOf("package=package"),
     );
     expect(() => Parser.parse(code, { luaVersion: "5.3" })).not.toThrow();
   });

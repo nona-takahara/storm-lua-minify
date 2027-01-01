@@ -145,6 +145,7 @@ describe("generated source maps", () => {
       fixture: "effect-aware-table",
       mode: {
         requireWrapper: false,
+        localInlining: false,
         runtimeProfile: "stormworks",
         localDeclarationHoisting: false,
       },
@@ -205,7 +206,11 @@ describe("generated source maps", () => {
       label: "source map control-flow keyword provenance",
       fixture: "control-flow-keywords",
       // Retain every keyword whose position is part of the contract.
-      mode: { requireWrapper: false, unusedCodeRemoval: false },
+      mode: {
+        requireWrapper: false,
+        unusedCodeRemoval: false,
+        blockSimplification: false,
+      },
     });
     const source = fs.readFileSync(
       fixtureEntryPath("control-flow-keywords"),

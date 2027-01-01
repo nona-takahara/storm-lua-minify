@@ -1,10 +1,10 @@
 // 定数畳み込みパス（#44）: 定数式の事前計算（例: `1+2` -> `3`）と、
-// 再代入されない定数ローカルの伝搬（例: `local x=1 print(x)` -> `print(1)`）を
-// opt-inで行う。既定では無効（minifier.tsのfoldConstants=trueのときのみ呼ばれる）。
+// 再代入されない定数ローカルの伝搬（例: `local x=1 print(x)` -> `print(1)`）を行う。
 //
-// 畳み込みの判断は2つの条件で決まる。値がその場で確定すること、そして畳み込んでも
-// プログラムの意味が変わらないこと。後者には、実行時エラーを消さないことも含む
-// （`1//0`はエラーを起こす式であって、値を持つ式ではない）。
+// 畳み込みの判断は3つの条件で決まる。値がその場で確定すること、畳み込んでも
+// プログラムの意味が変わらないこと、元の式より長くならないこと（`1/3`は計算しない）。
+// 2つ目には、実行時エラーを消さないことも含む（`1//0`はエラーを起こす式であって、
+// 値を持つ式ではない）。
 //
 // 定数として認める文字列を、エスケープを含まない印字可能ASCIIに限っているのは、
 // この条件を演算ごとに考え直さずに済ませるためである。この形の文字列は1文字が
@@ -22,6 +22,7 @@ import {
   LuaByteString,
   luaByteStringKey,
 } from "./luaString";
+import { shortestNumber, shortestString, utf8Length } from "./shortestLiteral";
 
 // ============================================================
 // 定数値の内部表現
@@ -278,8 +279,16 @@ function evalArithmetic(
     return { kind: "float", value: numAsFloat(l) / numAsFloat(r) };
   }
   if (op === "^") {
-    // `^`は常にfloat
-    return { kind: "float", value: Math.pow(numAsFloat(l), numAsFloat(r)) };
+    // `^`は常にfloat。JavaScriptとLuaでは最後の桁が食い違いうるので、
+    // 誤差の出ない整数どうしの累乗だけを計算する。
+    if (l.kind !== "int" || r.kind !== "int") return undefined;
+    if (r.value < 0n || r.value > 1023n) return undefined;
+    if (l.value > 1024n || l.value < -1024n) return undefined;
+    const power = l.value ** r.value;
+    const value = Number(power);
+    return Number.isFinite(value) && BigInt(value) === power
+      ? { kind: "float", value }
+      : undefined;
   }
 
   const bothInt = l.kind === "int" && r.kind === "int";
@@ -471,11 +480,28 @@ function isTruthy(v: ConstantValue): boolean {
   return !(v.kind === "nil" || (v.kind === "boolean" && !v.value));
 }
 
-function tryFoldBinary(
+/**
+ * 定数だけからなる式の値を、入れ子の奥まで計算する。途中の`1/3`がリテラルに
+ * ならなくても、`1/3*3`全体の値は求められる。
+ */
+function evaluate(expr: Parser.Expression): ConstantValue | undefined {
+  switch (expr.type) {
+    case "BinaryExpression":
+      return evaluateBinary(expr);
+    case "LogicalExpression":
+      return evaluateLogical(expr);
+    case "UnaryExpression":
+      return evaluateUnary(expr);
+    default:
+      return constantValueOf(expr);
+  }
+}
+
+function evaluateBinary(
   expr: Parser.BinaryExpression,
-): Parser.Expression | undefined {
-  const l = constantValueOf(expr.left);
-  const r = constantValueOf(expr.right);
+): ConstantValue | undefined {
+  const l = evaluate(expr.left);
+  const r = l && evaluate(expr.right);
   if (!l || !r) return undefined;
 
   const op = expr.operator;
@@ -522,80 +548,91 @@ function tryFoldBinary(
       );
     }
   }
-  if (!result) return undefined;
-  return literalNodeFor(result, expr);
+  return result;
 }
 
-function tryFoldLogical(
+function evaluateLogical(
   expr: Parser.LogicalExpression,
-): Parser.Expression | undefined {
-  const l = constantValueOf(expr.left);
+): ConstantValue | undefined {
+  const l = evaluate(expr.left);
   if (!l) return undefined;
-  const leftTruthy = isTruthy(l);
-
-  if (expr.operator === "and") {
-    if (!leftTruthy) {
-      // 左が偽なら右は評価されない。左を残す（右が定数でなくてよい）。
-      return literalNodeFor(l, expr);
-    }
-    const r = constantValueOf(expr.right);
-    if (!r) return undefined; // 右も定数のときだけ置き換える（関数呼び出し等の多値展開を守る）
-    return literalNodeFor(r, expr);
-  }
-
-  // or
-  if (leftTruthy) {
-    return literalNodeFor(l, expr);
-  }
-  const r = constantValueOf(expr.right);
-  if (!r) return undefined;
-  return literalNodeFor(r, expr);
+  // 左だけで決まるなら右は評価されない（右が定数でなくてよい）。右の値になるときは、
+  // 右も定数のときだけ計算する（関数呼び出し等の多値展開を守る）。
+  return isTruthy(l) === (expr.operator === "or") ? l : evaluate(expr.right);
 }
 
-function tryFoldUnary(
+function evaluateUnary(
   expr: Parser.UnaryExpression,
-): Parser.Expression | undefined {
-  if (expr.operator === "-" && expr.argument.type === "NumericLiteral") {
-    // constantValueOfはUnaryExpression("-", NumericLiteral)をそのまま定数として
-    // 認める（終端の形）。ここで同じ形へ畳み込み直すと、`changed`が真になり続け
-    // 前進しないまま無限ループになる。この形は既に確定した終端として扱い、
-    // 何もしない。
-    return undefined;
-  }
-  const v = constantValueOf(expr.argument);
+): ConstantValue | undefined {
+  const v = evaluate(expr.argument);
   if (!v) return undefined;
+  switch (expr.operator) {
+    case "not":
+      return { kind: "boolean", value: !isTruthy(v) };
+    case "-":
+      if (v.kind === "int")
+        return { kind: "int", value: BigInt.asIntN(64, -v.value) };
+      return v.kind === "float"
+        ? { kind: "float", value: -v.value }
+        : undefined;
+    case "~":
+      return v.kind === "int"
+        ? { kind: "int", value: BigInt.asIntN(64, ~v.value) }
+        : undefined;
+    case "#":
+      // Lua stringは共有decoderが返すbyte列なので、JavaScriptのcode unit数では
+      // なくbyte数を使う。tableへの`#`は実行時に決まるため対象外。
+      return v.kind === "string"
+        ? { kind: "int", value: BigInt(v.value.bytes.length) }
+        : undefined;
+  }
+}
 
-  if (expr.operator === "not") {
-    return literalNodeFor({ kind: "boolean", value: !isTruthy(v) }, expr);
-  }
-  if (expr.operator === "-") {
-    if (v.kind === "int") {
-      return literalNodeFor(
-        { kind: "int", value: BigInt.asIntN(64, -v.value) },
-        expr,
+/**
+ * 定数だけからなる式の、出力での長さの下限。区切りと括弧は数えない。
+ * 左だけで決まる`and`/`or`の右側のように、定数でない部分は1文字とみなす。
+ */
+function minimumPrintedLength(expr: Parser.Expression): number {
+  switch (expr.type) {
+    case "BinaryExpression":
+    case "LogicalExpression":
+      return (
+        minimumPrintedLength(expr.left) +
+        expr.operator.length +
+        minimumPrintedLength(expr.right)
       );
-    }
-    if (v.kind === "float") {
-      const negated = -v.value;
-      if (Object.is(negated, -0)) return undefined;
-      return literalNodeFor({ kind: "float", value: negated }, expr);
-    }
+    case "UnaryExpression":
+      return expr.operator.length + minimumPrintedLength(expr.argument);
+    case "NumericLiteral":
+      return shortestNumber(expr.raw).length;
+    case "StringLiteral":
+      return utf8Length(shortestString(expr));
+    case "NilLiteral":
+    case "BooleanLiteral":
+      return expr.raw.length;
+    default:
+      return 1;
+  }
+}
+
+/** 式を計算済みのリテラルに置き換える。元の式より長くなるなら置き換えない。 */
+function tryFold(
+  expr:
+    Parser.BinaryExpression | Parser.LogicalExpression | Parser.UnaryExpression,
+): Parser.Expression | undefined {
+  // `-1`は既に確定した終端の形。同じ形へ畳み込み直すと、`changed`が真になり続け
+  // 前進しないまま無限ループになる。
+  if (
+    expr.type === "UnaryExpression" &&
+    expr.operator === "-" &&
+    expr.argument.type === "NumericLiteral"
+  )
     return undefined;
-  }
-  if (expr.operator === "~") {
-    if (v.kind !== "int") return undefined;
-    return literalNodeFor(
-      { kind: "int", value: BigInt.asIntN(64, ~v.value) },
-      expr,
-    );
-  }
-  // 残るのは`#`。Lua stringは共有decoderが返すbyte列なので、JavaScriptの
-  // code unit数ではなくbyte数を使う。tableへの`#`は実行時に決まるため対象外。
-  if (v.kind !== "string") return undefined;
-  return literalNodeFor(
-    { kind: "int", value: BigInt(v.value.bytes.length) },
-    expr,
-  );
+  const value = evaluate(expr);
+  const literal = value && literalNodeFor(value, expr);
+  return literal && minimumPrintedLength(literal) <= minimumPrintedLength(expr)
+    ? literal
+    : undefined;
 }
 
 // ============================================================
@@ -633,29 +670,6 @@ function collectReassignedSymbols(facts: OptimizerFacts): Set<Symbol> {
     }
   });
   return out;
-}
-
-// 伝搬した値が印字時に何バイトになるかを見積もる。畳み込みの出力経路
-// （intLiteralNode/floatLiteralNode/literalNodeFor）と同じ表記規則で数える。
-function printedLengthOf(value: ConstantValue): number {
-  switch (value.kind) {
-    case "nil":
-      return 3; // "nil"
-    case "boolean":
-      return value.value ? 4 : 5; // "true" / "false"
-    case "int": {
-      const abs = value.value < 0n ? -value.value : value.value;
-      return (value.value < 0n ? 1 : 0) + abs.toString(10).length;
-    }
-    case "float": {
-      const abs = Math.abs(value.value);
-      let raw = String(abs);
-      if (!/[.eE]/.test(raw)) raw += ".0";
-      return (value.value < 0 ? 1 : 0) + raw.length;
-    }
-    case "string":
-      return new TextEncoder().encode(value.raw).length;
-  }
 }
 
 // 参照が複数ある定数ローカルを配ってよいか。
@@ -712,7 +726,10 @@ function collectPropagationCandidates(
       const refCount = symbol.references.length;
       if (
         refCount === 1 ||
-        worthPropagatingWhenShared(printedLengthOf(value), refCount)
+        worthPropagatingWhenShared(
+          minimumPrintedLength(statement.init[0]),
+          refCount,
+        )
       ) {
         out.set(symbol, value);
       }
@@ -731,7 +748,8 @@ interface RewriteContext {
   readonly resolved: ResolveResult;
   readonly propagate: ReadonlyMap<Symbol, ConstantValue>;
   readonly evaluateExpressions: boolean;
-  changed: boolean;
+  evaluated: boolean;
+  propagated: boolean;
 }
 
 function rewriteCallLike(
@@ -763,7 +781,7 @@ function rewriteExpression(
         // 伝搬の結果は、置き換えられた参照側のIdentifierの位置を使う（宣言側ではない）。
         const literal = literalNodeFor(value, expr);
         if (literal) {
-          ctx.changed = true;
+          ctx.propagated = true;
           return literal;
         }
       }
@@ -778,9 +796,9 @@ function rewriteExpression(
     case "BinaryExpression": {
       expr.left = rewriteExpression(expr.left, ctx);
       expr.right = rewriteExpression(expr.right, ctx);
-      const folded = ctx.evaluateExpressions ? tryFoldBinary(expr) : undefined;
+      const folded = ctx.evaluateExpressions ? tryFold(expr) : undefined;
       if (folded) {
-        ctx.changed = true;
+        ctx.evaluated = true;
         return folded;
       }
       return expr;
@@ -788,18 +806,18 @@ function rewriteExpression(
     case "LogicalExpression": {
       expr.left = rewriteExpression(expr.left, ctx);
       expr.right = rewriteExpression(expr.right, ctx);
-      const folded = ctx.evaluateExpressions ? tryFoldLogical(expr) : undefined;
+      const folded = ctx.evaluateExpressions ? tryFold(expr) : undefined;
       if (folded) {
-        ctx.changed = true;
+        ctx.evaluated = true;
         return folded;
       }
       return expr;
     }
     case "UnaryExpression": {
       expr.argument = rewriteExpression(expr.argument, ctx);
-      const folded = ctx.evaluateExpressions ? tryFoldUnary(expr) : undefined;
+      const folded = ctx.evaluateExpressions ? tryFold(expr) : undefined;
       if (folded) {
-        ctx.changed = true;
+        ctx.evaluated = true;
         return folded;
       }
       return expr;
@@ -938,9 +956,9 @@ function rewriteBlock(body: Parser.Statement[], ctx: RewriteContext): void {
 
 /**
  * 定数式の事前計算（畳み込み）と、定数ローカル変数の伝搬を1回分行う。
- * removeUnusedLocalsと同じ形で、変更があればtrueを返す。呼び出し側は変化が
+ * それぞれが何かを書き換えたかを返す。呼び出し側は変化が
  * 無くなるまで繰り返す。各回の変換は必ずノード数か参照数を減らす
- * （減らない変換を入れると無限ループになる。tryFoldUnaryの終端形保護や
+ * （減らない変換を入れると無限ループになる。tryFoldの終端形保護や
  * intLiteralNodeのINT64_MIN見送りはこの不変条件を守るためのもの）。
  */
 export function foldConstants(
@@ -952,7 +970,7 @@ export function foldConstants(
     readonly evaluateExpressions?: boolean;
     readonly propagateLocals?: boolean;
   } = {},
-): boolean {
+): { readonly evaluated: boolean; readonly propagated: boolean } {
   const reassigned = collectReassignedSymbols(facts);
   const propagate =
     options.propagateLocals === false
@@ -967,10 +985,11 @@ export function foldConstants(
     resolved,
     propagate,
     evaluateExpressions: options.evaluateExpressions !== false,
-    changed: false,
+    evaluated: false,
+    propagated: false,
   };
   rewriteBlock(chunk.body, ctx);
-  return ctx.changed;
+  return { evaluated: ctx.evaluated, propagated: ctx.propagated };
 }
 
 // テストの再パース検査用に、定数値の分類器と内部表現を公開する。

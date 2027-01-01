@@ -3,19 +3,50 @@ import Parser, { Comment, Options } from "luaparse";
 import path from "path";
 import fs from "fs";
 import { SourceNode } from "source-map";
-import { Chunk, MinifyFile } from "./ast2lua";
-import { findModuleReferences, ModuleReference } from "./linker";
-import { resolveScopes, ResolveResult } from "./resolver";
-import { assignRenames, RenameResult } from "./renamer";
+import { Chunk, MinifyFile, isKeyword, isPropertyCall } from "./ast2lua";
 import {
-  classifyAndRenameGlobals,
+  findModuleReferences,
+  ModuleReference,
+  RESERVED_MODULE_FUNCTION_NAMES,
+} from "./linker";
+import {
+  identifierText,
+  shortestNumber,
+  shortestString,
+} from "./shortestLiteral";
+import {
+  resolveScopes,
+  ResolveResult,
+  Symbol as LocalSymbol,
+} from "./resolver";
+import { assignNames, NameAssignment } from "./renamer";
+import { findSameVariables, LinkedModule, LinkedProgram } from "./programWalk";
+import {
+  collectGlobalsUsedAsValue,
   collectProgramWrittenGlobals,
+  collectRenameableGlobals,
+  dynamicGlobalAccess,
 } from "./globalRename";
-import { insertGlobalAliases } from "./transform";
+import { GlobalStability } from "./evaluationOrder";
+import { inlineExpressionFunctions } from "./inlineExpressionFunctions";
+import { planSharedModules, SharedModules } from "./sharedModules";
+import { inlineLocals } from "./inlineLocals";
+import { simplifyBlocks } from "./simplifyBlocks";
+import { STANDARD_GLOBALS } from "./runtimeGlobals";
+import {
+  AliasKind,
+  AliasPlan,
+  AliasPlanner,
+  aliasSymbols,
+  chooseAliases,
+  createAliasPlanner,
+} from "./aliases";
 import { SourceMetadata } from "./sourceMetadata";
+import { markTruncatedExpressions } from "./truncatedCall";
 import { removeUnusedLocals } from "./removeUnused";
 import { foldConstants } from "./constantFold";
-import { buildRequireWrapperAst, GeneratedStatement } from "./generatedAst";
+import { GeneratedStatement } from "./generatedAst";
+import { buildRequireWrapper, RequireWrapper } from "./requireWrapper";
 import {
   applyStatementSchedule,
   planStatementSchedule,
@@ -38,9 +69,6 @@ import {
 import { propagateInterproceduralConstants } from "./interproceduralConstants";
 import {
   inlineBoundStatementFunctions,
-  inlineClosedStatementFunctions,
-  inlineClosedSingleUseFunctions,
-  inlineLiteralArgumentFunctions,
   inlineTailCallFunctions,
   pruneTrailingUnusedParameters,
 } from "./functionRewrites";
@@ -75,15 +103,19 @@ import {
 } from "./options";
 import { CompilationProgress } from "./progress";
 import { CostSnapshotClone } from "./costSnapshot";
+import {
+  closeCostGateVariants,
+  CostGate,
+  CostGateKey,
+  costGates,
+  costGateStageKey,
+  CostGateVariants,
+  uniformCostGateVariants,
+} from "./costGates";
 
 export type { RuntimeProfile } from "./runtimeEnvironment";
 export type { MinifierMode } from "./options";
 export type { CompilationProgress } from "./progress";
-
-const NO_RENAME: RenameResult = {
-  nameOf: () => undefined,
-  usedNames: new Set(),
-};
 
 // DCE uses the owning minifier's fixed runtime/introspection policy. Keep its
 // facts separate from language-only facts shared by fold and optimizer analysis.
@@ -97,24 +129,6 @@ interface ParsedModuleInput {
 
 type MinifierInputCache = Map<string, ParsedModuleInput>;
 
-type CostGateVariant = "baseline" | "trial";
-type CostGateKey =
-  | "fieldRename"
-  | "scheduler"
-  | "exportDce"
-  | "fieldFact"
-  | "aggregateSpecialization"
-  | "functionRewrite";
-
-interface CostGateVariants {
-  readonly fieldRename: CostGateVariant;
-  readonly scheduler: CostGateVariant;
-  readonly exportDce: CostGateVariant;
-  readonly fieldFact: CostGateVariant;
-  readonly aggregateSpecialization: CostGateVariant;
-  readonly functionRewrite: CostGateVariant;
-}
-
 interface EvaluatedCostVariant {
   readonly minifier: Minifier;
   readonly output: SourceNode;
@@ -123,6 +137,9 @@ interface EvaluatedCostVariant {
 }
 
 // Keys describe all producers that can still affect a stage, not AST similarity.
+/** `collectGlobalsUsedAsValue`の結果を、モジュールが変わるまで使い回すためのキー。 */
+const GLOBALS_USED_AS_VALUE = {};
+
 class CostEvaluationCache extends Map<string, EvaluatedCostVariant> {
   linked?: Minifier;
   readonly optimized = new Map<string, Minifier>();
@@ -157,16 +174,17 @@ class CostVariantProgress implements CompilationProgress {
   }
 }
 
-// Remove consumers before producers. A producer is therefore measured while
-// every downstream transformation that may expose its savings is still active.
-const COST_GATE_ABLATION_ORDER: readonly CostGateKey[] = [
-  "fieldRename",
-  "scheduler",
+/** 書き換えの有無を`effectiveGates`に記録している変換。 */
+const OBSERVED_GATES: ReadonlySet<CostGateKey> = new Set<CostGateKey>([
+  "globalAlias",
+  "memberAlias",
+  "literalAlias",
   "exportDce",
-  "fieldFact",
-  "aggregateSpecialization",
-  "functionRewrite",
-];
+  "constantPropagation",
+  "constantEvaluation",
+  "repeatedInline",
+  "moduleSharing",
+]);
 
 function sourceRangeOf(node: object): [number, number] | undefined {
   return (node as { range?: [number, number] }).range;
@@ -179,7 +197,6 @@ function copyMap<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>): void {
 
 export class Minifier {
   readonly entryFilePath: string;
-  readonly identifiersInUse: Set<string>;
   readonly moduleSourceText: Map<string, string>;
   readonly moduleAST: Map<string, Chunk>;
   readonly moduleNameAndFileName: Map<string, string>;
@@ -193,18 +210,23 @@ export class Minifier {
   private readonly hoistedComments = new Map<Comment, SourceNode>();
   // モジュールごとのResolveパスの結果（Linkパスで一度だけ計算し使い回す）
   private readonly moduleResolve = new Map<string, ResolveResult>();
-  // モジュールごとのRenameパスの結果（初回アクセス時に計算しキャッシュする）
-  private readonly renameCache = new Map<string, RenameResult>();
-  // #8a: プログラム全体を横断して決定された「内部グローバル名 -> 短縮名」の対応
-  private globalRenames = new Map<string, string>();
+  /** 全モジュールの新しい名前。最後のAST変換が終わった後に決める。 */
+  private names?: NameAssignment;
+  /** 先頭にまとめて宣言する別名。名前と一緒に決める。 */
+  private aliasPlan?: AliasPlan;
+  /** 本体を先頭の関数に置くモジュール。 */
+  private sharedModules?: SharedModules;
+  private requireWrapper?: RequireWrapper;
+  /** 何度も呼ぶ関数を、呼び出す場所へ書いてよい段階に入ったか。 */
+  private inlinesRepeatedCalls = false;
+  private sameVariablesForOutput:
+    ReadonlyMap<LocalSymbol, LocalSymbol> | undefined;
   private readonly moduleMetadata = new Map<string, SourceMetadata>();
   private readonly diagnosticCollector?: OptimizationDiagnosticCollector;
-  private readonly schedulerVariant?: "baseline" | "trial";
-  private readonly functionRewriteVariant?: "baseline" | "trial";
-  private readonly fieldFactVariant?: "baseline" | "trial";
-  private readonly aggregateSpecializationVariant?: "baseline" | "trial";
-  private readonly exportDceVariant?: "baseline" | "trial";
-  private readonly fieldRenameVariant?: "baseline" | "trial";
+  /** 候補として作られたとき、どの変換を試すか。`undefined`なら候補を選ぶ側。 */
+  private readonly costGateVariants?: CostGateVariants;
+  /** 実際に何かを書き換えた変換。ここに無い変換は、外しても出力が同じになる。 */
+  private readonly effectiveGates = new Set<CostGateKey>();
   private readonly progress?: CompilationProgress;
   // Transactional variants mutate independent AST copies, but their source
   // bytes and initial parse are identical. Keep one untouched parse template
@@ -224,31 +246,14 @@ export class Minifier {
     entryFilePath: string,
     luaParseSettings: Partial<Options>,
     mode: MinifierMode,
-    schedulerVariantOrProgress?: "baseline" | "trial" | CompilationProgress,
-    functionRewriteVariant?: "baseline" | "trial",
-    fieldFactVariant?: "baseline" | "trial",
-    aggregateSpecializationVariant?: "baseline" | "trial",
-    exportDceVariant?: "baseline" | "trial",
-    fieldRenameVariant?: "baseline" | "trial",
     progress?: CompilationProgress,
     inputCache?: MinifierInputCache,
+    costGateVariants?: CostGateVariants,
   ) {
-    this.schedulerVariant =
-      typeof schedulerVariantOrProgress === "string"
-        ? schedulerVariantOrProgress
-        : undefined;
-    this.functionRewriteVariant = functionRewriteVariant;
-    this.fieldFactVariant = fieldFactVariant;
-    this.aggregateSpecializationVariant = aggregateSpecializationVariant;
-    this.exportDceVariant = exportDceVariant;
-    this.fieldRenameVariant = fieldRenameVariant;
-    this.progress =
-      typeof schedulerVariantOrProgress === "object"
-        ? schedulerVariantOrProgress
-        : progress;
+    this.costGateVariants = costGateVariants;
+    this.progress = progress;
     this.inputCache = inputCache ?? new Map<string, ParsedModuleInput>();
     this.entryFilePath = entryFilePath;
-    this.identifiersInUse = new Set<string>();
     this.moduleSourceText = new Map<string, string>();
     this.moduleAST = new Map<string, Chunk>();
     this.moduleNameAndFileName = new Map<string, string>();
@@ -295,6 +300,12 @@ export class Minifier {
     return this.parseOnce();
   }
 
+  /** `require`先も含めて、プログラムが代入しているグローバルの名前。何も書き換えない。 */
+  assignedGlobals(): ReadonlySet<string> {
+    this.loadModules();
+    return collectProgramWrittenGlobals(this.moduleResolve);
+  }
+
   /**
    * Evaluate cost-gated transforms as one coalition, then remove a gate only
    * when its absence makes the complete final output strictly shorter.
@@ -303,20 +314,20 @@ export class Minifier {
    * find its global minimum. This deterministic backward sweep deliberately
    * chooses a narrower contract: it keeps interactions present in the full
    * trial and finds the best point on one monotonic deletion path in at most
-   * N+2 evaluations. The all-off baseline remains the final upper bound.
+   * N+2 evaluations. A gate that rewrote nothing needs no evaluation of its own. The all-off baseline remains the final upper bound.
    */
   private parseWithCostGateSelection(): SourceNode {
     const gates = this.costGatesToSelect();
     const evaluated = new CostEvaluationCache();
     const baseline = this.evaluateCostVariant(
-      this.costGateVariants("baseline"),
+      uniformCostGateVariants(this.mode, "baseline"),
       "Evaluate cost-gated baseline",
       evaluated,
     );
     let fullTrial: EvaluatedCostVariant;
     try {
       fullTrial = this.evaluateCostVariant(
-        this.costGateVariants("trial"),
+        uniformCostGateVariants(this.mode, "trial"),
         "Evaluate joint cost-gated trial",
         evaluated,
       );
@@ -331,27 +342,27 @@ export class Minifier {
     }
     let current = fullTrial;
 
-    for (const gate of COST_GATE_ABLATION_ORDER) {
-      if (!gates.includes(gate) || current.variants[gate] === "baseline")
+    for (const gate of gates) {
+      if (current.variants[gate.key] === "baseline") continue;
+      // Producers can enable later passes, but only by rewriting something.
+      if (
+        OBSERVED_GATES.has(gate.key) &&
+        !current.minifier.effectiveGates.has(gate.key)
+      )
         continue;
-      const variants: CostGateVariants = {
+      const variants = closeCostGateVariants({
         ...current.variants,
-        [gate]: "baseline",
-        // Specialization is executed inside the function-rewrite pipeline;
-        // keep the mask and final diagnostics closed over that dependency.
-        ...(gate === "functionRewrite"
-          ? { aggregateSpecialization: "baseline" as const }
-          : {}),
-      };
+        [gate.key]: "baseline",
+      });
       let withoutGate: EvaluatedCostVariant;
       try {
         withoutGate = this.evaluateCostVariant(
           variants,
-          `Evaluate joint trial without ${this.costGateLabel(gate)}`,
+          `Evaluate joint trial without ${gate.label}`,
           evaluated,
         );
       } catch (error) {
-        this.recordCostFailure(error, "ablation", gate);
+        this.recordCostFailure(error, "ablation", gate.key);
         continue;
       }
       // Keep ties in the joint trial: a gate whose isolated contribution is
@@ -367,10 +378,10 @@ export class Minifier {
     gates.forEach((gate) => {
       this.recordFinalGateDecision(
         gate,
-        accepted && current.variants[gate] === "trial"
+        accepted && current.variants[gate.key] === "trial"
           ? "accepted"
           : "rejected",
-        accepted && current.variants[gate] === "trial"
+        accepted && current.variants[gate.key] === "trial"
           ? "final-output-shorter"
           : "final-output-not-shorter",
       );
@@ -430,9 +441,7 @@ export class Minifier {
     label: string,
     evaluated: CostEvaluationCache,
   ): EvaluatedCostVariant {
-    const key = COST_GATE_ABLATION_ORDER.map((gate) =>
-      variants[gate] === "trial" ? "1" : "0",
-    ).join("");
+    const key = costGateStageKey(variants, ["optimize", "transform", "print"]);
     const cached = evaluated.get(key);
     if (cached) return cached;
     this.progress?.addSteps(1);
@@ -444,14 +453,9 @@ export class Minifier {
       this.entryFilePath,
       this.luaParseSettings,
       this.mode,
-      variants.scheduler,
-      variants.functionRewrite,
-      variants.fieldFact,
-      variants.aggregateSpecialization,
-      variants.exportDce,
-      variants.fieldRename,
       candidateProgress,
       this.inputCache,
+      variants,
     );
     let output: SourceNode;
     try {
@@ -463,114 +467,30 @@ export class Minifier {
     const result = {
       minifier,
       output,
-      byteLength: new TextEncoder().encode(output.toString()).length,
+      byteLength: Buffer.byteLength(output.toString()),
       variants,
     };
     evaluated.set(key, result);
     return result;
   }
 
-  private costGateVariants(fallback: CostGateVariant): CostGateVariants {
-    const selected = new Set(this.costGatesToSelect());
-    const variant = (
-      gate: CostGateKey,
-      explicit: CostGateVariant | undefined,
-    ): CostGateVariant =>
-      explicit ?? (selected.has(gate) ? fallback : "baseline");
-    const functionRewrite = variant(
-      "functionRewrite",
-      this.functionRewriteVariant,
+  private costGatesToSelect(): CostGate[] {
+    if (this.costGateVariants) return [];
+    return costGates.filter((gate) => gate.enabled(this.mode));
+  }
+
+  /** オプションと実行環境が、その変換を許しているか。 */
+  private gateEnabled(gate: CostGateKey): boolean {
+    return (
+      costGates.find(({ key }) => key === gate)?.enabled(this.mode) === true
     );
-    return {
-      fieldRename: variant("fieldRename", this.fieldRenameVariant),
-      scheduler: variant("scheduler", this.schedulerVariant),
-      exportDce: variant("exportDce", this.exportDceVariant),
-      fieldFact: variant("fieldFact", this.fieldFactVariant),
-      aggregateSpecialization:
-        functionRewrite === "baseline"
-          ? "baseline"
-          : variant(
-              "aggregateSpecialization",
-              this.aggregateSpecializationVariant,
-            ),
-      functionRewrite,
-    };
   }
 
-  private costGatesToSelect(): CostGateKey[] {
-    return COST_GATE_ABLATION_ORDER.filter((gate) => {
-      switch (gate) {
-        case "fieldRename":
-          return (
-            this.fieldRenameVariant === undefined && this.fieldRenamesEnabled()
-          );
-        case "scheduler":
-          return (
-            this.schedulerVariant === undefined &&
-            this.requiresSchedulerSelection()
-          );
-        case "exportDce":
-          return this.exportDceVariant === undefined && this.exportDceEnabled();
-        case "fieldFact":
-          return (
-            this.fieldFactVariant === undefined && this.fieldFactsEnabled()
-          );
-        case "aggregateSpecialization":
-          return (
-            this.aggregateSpecializationVariant === undefined &&
-            this.functionSpecializationEnabled()
-          );
-        case "functionRewrite":
-          return (
-            this.functionRewriteVariant === undefined &&
-            this.functionRewritesEnabled()
-          );
-      }
-    });
-  }
-
-  private costGateLabel(gate: CostGateKey): string {
-    switch (gate) {
-      case "fieldRename":
-        return "field renaming";
-      case "scheduler":
-        return "statement scheduling";
-      case "exportDce":
-        return "unused export removal";
-      case "fieldFact":
-        return "field optimization";
-      case "aggregateSpecialization":
-        return "function specialization";
-      case "functionRewrite":
-        return "function rewrites";
-    }
-  }
-
-  private recordFinalGateDecision(
-    gate: CostGateKey,
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-  ): void {
-    switch (gate) {
-      case "fieldRename":
-        this.recordFinalFieldRenameDecision(decision, reason);
-        return;
-      case "scheduler":
-        this.recordFinalSchedulerDecision(decision, reason);
-        return;
-      case "exportDce":
-        this.recordFinalExportDceDecision(decision, reason);
-        return;
-      case "fieldFact":
-        this.recordFinalFieldFactDecision(decision, reason);
-        return;
-      case "aggregateSpecialization":
-        this.recordFinalAggregateSpecializationDecision(decision, reason);
-        return;
-      case "functionRewrite":
-        this.recordFinalFunctionRewriteDecision(decision, reason);
-    }
+  /** この候補で、その変換を行うか。 */
+  private gateOpen(gate: CostGateKey): boolean {
+    return (
+      this.costGateVariants?.[gate] !== "baseline" && this.gateEnabled(gate)
+    );
   }
 
   /**
@@ -593,6 +513,7 @@ export class Minifier {
       this.moduleMetadata.set(name, metadata.fork(snapshot)),
     );
     this.linkedAstGeneration = source.linkedAstGeneration;
+    source.effectiveGates.forEach((gate) => this.effectiveGates.add(gate));
     this.copyDiagnosticsFrom(source);
   }
 
@@ -602,13 +523,8 @@ export class Minifier {
   ): SourceNode {
     // Reentry can expose new specialization/function opportunities after fields,
     // exports, fold and DCE. These four producers therefore stay in one stage.
-    const prefixKey = [
-      variants.functionRewrite,
-      variants.aggregateSpecialization,
-      variants.fieldFact,
-      variants.exportDce,
-    ].join(":");
-    const transformKey = prefixKey + ":" + variants.scheduler;
+    const prefixKey = costGateStageKey(variants, ["optimize"]);
+    const transformKey = costGateStageKey(variants, ["optimize", "transform"]);
     let transformed = cache.transformed.get(transformKey);
     if (!transformed) {
       let optimized = cache.optimized.get(prefixKey);
@@ -622,6 +538,12 @@ export class Minifier {
         optimized = this.newCostSnapshotOwner(variants);
         optimized.forkCostSnapshot(cache.linked);
         optimized.optimizeLinkedModules();
+        // このあとは複製の元になるだけなので、解析の結果を手放す。
+        optimized.modulePasses.clear();
+        optimized.wholeProgramObjectsCache = undefined;
+        optimized.wholeProgramObjectsValue = undefined;
+        optimized.wholeProgramFieldsValue = undefined;
+        optimized.wholeProgramExportsValue = undefined;
         cache.optimized.set(prefixKey, optimized);
       }
       transformed = this.newCostSnapshotOwner(variants);
@@ -643,7 +565,10 @@ export class Minifier {
       ":" +
       (this.wholeProgramFieldRenamesValue?.shortenedFields
         ? "renamed"
-        : "plain");
+        : "plain") +
+      (["globalAlias", "memberAlias", "literalAlias"] as const)
+        .map((gate) => (this.gateOpen(gate) ? ":" + gate : ""))
+        .join("");
     const output = this.finishOutput(cache.printed.get(printKey));
     cache.printed.set(printKey, output);
     return output;
@@ -654,14 +579,9 @@ export class Minifier {
       this.entryFilePath,
       this.luaParseSettings,
       this.mode,
-      variants.scheduler,
-      variants.functionRewrite,
-      variants.fieldFact,
-      variants.aggregateSpecialization,
-      variants.exportDce,
-      variants.fieldRename,
       this.progress,
       this.inputCache,
+      variants,
     );
   }
 
@@ -701,6 +621,7 @@ export class Minifier {
     this.progress?.tick();
     this.progress?.startStep("Remove unused code");
     this.removeUnusedAll();
+    this.simplifyStatementsAll();
     this.reenterTransforms(
       this.linkOrder.filter(
         (name) => initialResolves.get(name) !== this.moduleResolve.get(name),
@@ -710,11 +631,7 @@ export class Minifier {
   }
 
   private transformLinkedModules(): void {
-    this.progress?.addSteps(2);
-    this.progress?.startStep("Plan global names");
-    this.rebuildIdentifiersInUse();
-    this.computeGlobalRenames();
-    this.progress?.tick();
+    this.progress?.addSteps(1);
     this.progress?.startStep("Transform statements");
     this.transformAll();
     this.progress?.tick();
@@ -724,9 +641,9 @@ export class Minifier {
     this.progress?.addSteps(1);
     this.progress?.startStep("Finalize whole-program analyses");
     if (
-      this.functionRewritesEnabled() ||
-      this.fieldFactsEnabled() ||
-      this.fieldRenamesEnabled()
+      this.gateEnabled("functionRewrite") ||
+      this.gateEnabled("fieldFact") ||
+      this.gateEnabled("fieldRename")
     ) {
       // fold/remove/schedule may have changed any module after method rewrites. Publish only a
       // snapshot rebuilt from the complete linked AST generation consumed by final Rename/Print.
@@ -749,7 +666,7 @@ export class Minifier {
 
   private planFinalFieldRenames(): void {
     if (
-      this.fieldRenameVariant === "trial" &&
+      this.gateOpen("fieldRename") &&
       this.wholeProgramObjectsValue &&
       this.wholeProgramFieldsValue &&
       this.wholeProgramExportsValue
@@ -760,7 +677,13 @@ export class Minifier {
               this.wholeProgramObjectsValue,
               this.entryModule,
               (moduleName) => this.getSourceMetadata(moduleName),
-              { neverRenameFields: this.mode.neverRenameFields },
+              {
+                neverRenameFields: this.mode.neverRenameFields,
+                externalGlobals: new Set([
+                  ...(this.mode.neverRenameGlobals ?? []),
+                  ...this.annotationProtectedGlobals(),
+                ]),
+              },
             )
           : planWholeProgramFieldRenames(
               this.wholeProgramObjectsValue,
@@ -776,17 +699,12 @@ export class Minifier {
   }
 
   private finishOutput(cachedOutput?: SourceNode): SourceNode {
-    this.progress?.addSteps(2);
-    this.progress?.startStep("Rename identifiers");
-    this.renameAll();
-    this.progress?.tick();
-
+    this.progress?.addSteps(1);
     this.progress?.startStep("Generate Lua and source map");
     if (cachedOutput) return cachedOutput;
+    this.chooseNames();
     this.hoistedComments.clear();
-    const printed = this.mode.requireWrapper
-      ? this.printModuleWithRequireWrapper()
-      : this.printModule(this.entryModule);
+    const printed = this.printProgram();
     const result = this.withHoistedComments(printed);
 
     this.moduleSourceText.forEach((v, k) => {
@@ -801,7 +719,7 @@ export class Minifier {
   }
 
   private rewriteWholeProgramExportsAll(): void {
-    if (this.exportDceVariant !== "trial" || !this.exportDceEnabled()) return;
+    if (!this.gateOpen("exportDce")) return;
     const objectAnalysis = this.analyzeWholeProgramObjects();
     const exportAnalysis = analyzeWholeProgramExports(
       objectAnalysis,
@@ -849,6 +767,7 @@ export class Minifier {
       }),
     );
     if (!result.changed) return;
+    this.effectiveGates.add("exportDce");
     this.linkOrder.forEach((moduleName) => {
       const ast = this.moduleAST.get(moduleName);
       if (!ast) throw new Error(moduleName + " is not found");
@@ -879,8 +798,7 @@ export class Minifier {
   }
 
   private rewriteWholeProgramFieldsAll(): void {
-    if (this.fieldFactVariant === "baseline" || !this.fieldFactsEnabled())
-      return;
+    if (!this.gateOpen("fieldFact")) return;
     const objectAnalysis = this.analyzeWholeProgramObjects();
     const fieldAnalysis = analyzeWholeProgramFields(objectAnalysis, {
       trustAnnotations: this.mode.assumeAnnotations === true,
@@ -913,24 +831,7 @@ export class Minifier {
       const ast = this.moduleAST.get(moduleName);
       if (!ast) throw new Error(moduleName + " is not found");
       this.moduleChanged(moduleName);
-      const passes = this.passesFor(moduleName);
-      passes.runUntilStable("fold-constructor-field-constants", (resolved) => {
-        const facts = passes.analysis(
-          OPTIMIZER_FACTS_CACHE_KEY,
-          analyzeOptimizerFactsAtGeneration,
-        );
-        const changed = foldConstants(
-          ast,
-          resolved,
-          this.getSourceMetadata(moduleName),
-          facts,
-          {
-            evaluateExpressions: this.mode.constantExpressionEvaluation,
-            propagateLocals: this.mode.localConstantPropagation,
-          },
-        );
-        return { changed, invalidatesResolve: changed };
-      });
+      this.foldLocalConstants(moduleName, "fold-constructor-field-constants");
     });
     this.diagnosticCollector?.record({
       pass: "whole-program-constructor-field-rewrite",
@@ -964,11 +865,7 @@ export class Minifier {
 
   /** Function-summary consumers run before scheduling and final rename/print. */
   private rewriteFunctionsAll(runLocal = true): void {
-    if (
-      this.functionRewriteVariant === "baseline" ||
-      !this.functionRewritesEnabled()
-    )
-      return;
+    if (!this.gateOpen("functionRewrite")) return;
 
     let initialWholeProgram = this.analyzeWholeProgramObjects();
     this.recordWholeProgramObjectDiagnostics(initialWholeProgram);
@@ -977,10 +874,7 @@ export class Minifier {
         (method) => method.target.declaration,
       ),
     );
-    if (
-      this.mode.functionSpecialization &&
-      this.aggregateSpecializationVariant !== "baseline"
-    ) {
+    if (this.gateOpen("aggregateSpecialization")) {
       const initialFieldFacts = analyzeWholeProgramFields(initialWholeProgram, {
         trustAnnotations: this.mode.assumeAnnotations === true,
         metadataOf: (moduleName) => this.getSourceMetadata(moduleName),
@@ -1094,11 +988,7 @@ export class Minifier {
 
   /** Only shrinking consumers are scheduled here; each pass gets a fresh Resolve. */
   private rewriteFunctionsInModule(moduleName: string): boolean {
-    if (
-      this.functionRewriteVariant === "baseline" ||
-      !this.functionRewritesEnabled()
-    )
-      return false;
+    if (!this.gateOpen("functionRewrite")) return false;
     const ast = this.moduleAST.get(moduleName);
     const resolved = this.moduleResolve.get(moduleName);
     if (!ast || !resolved) throw new Error(moduleName + " is not found");
@@ -1177,40 +1067,29 @@ export class Minifier {
         );
         return { changed: result.changed, invalidatesResolve: result.changed };
       });
-    if (this.mode.functionInlining)
-      passes.run("inline-closed-single-use-functions", (currentResolve) => {
+    if (this.mode.functionInlining) {
+      const stability = this.globalStability();
+      passes.run("inline-expression-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
-        const result = inlineClosedSingleUseFunctions(
-          analysis.interprocedural,
+        const result = inlineExpressionFunctions(
+          ast,
+          analysis.callGraph,
           currentResolve,
           this.getSourceMetadata(moduleName),
+          {
+            ...stability,
+            inlineRepeatedCalls: this.inlinesRepeatedCalls,
+          },
         );
-        recordAccepted(
-          "inline-closed-single-use-functions",
-          result.inlinedFunctions,
-        );
+        if (result.inlinedRepeatedCalls)
+          this.effectiveGates.add("repeatedInline");
+        recordAccepted("inline-expression-functions", result.inlinedFunctions);
         return {
           changed: result.changed,
           invalidatesResolve: result.changed,
         };
       });
-    if (this.mode.functionInlining)
-      passes.run("inline-literal-argument-functions", (currentResolve) => {
-        const analysis = passes.optimizerAnalysis();
-        const result = inlineLiteralArgumentFunctions(
-          analysis.interprocedural,
-          currentResolve,
-          this.getSourceMetadata(moduleName),
-        );
-        recordAccepted(
-          "inline-literal-argument-functions",
-          result.inlinedFunctions,
-        );
-        return {
-          changed: result.changed,
-          invalidatesResolve: result.changed,
-        };
-      });
+    }
     if (this.mode.functionInlining)
       passes.run("inline-tail-call-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
@@ -1242,24 +1121,6 @@ export class Minifier {
         };
       });
     if (this.mode.functionInlining)
-      passes.run("inline-closed-statement-functions", (currentResolve) => {
-        const analysis = passes.optimizerAnalysis();
-        const result = inlineClosedStatementFunctions(
-          ast,
-          analysis.interprocedural,
-          currentResolve,
-          this.getSourceMetadata(moduleName),
-        );
-        recordAccepted(
-          "inline-closed-statement-functions",
-          result.inlinedFunctions,
-        );
-        return {
-          changed: result.changed,
-          invalidatesResolve: result.changed,
-        };
-      });
-    if (this.mode.functionInlining)
       passes.run("inline-bound-statement-functions", (currentResolve) => {
         const analysis = passes.optimizerAnalysis();
         const localResources = analyzeLocalResourceUsage(ast);
@@ -1282,6 +1143,8 @@ export class Minifier {
                 ),
               );
             },
+            canExtendLocals:
+              this.mode.localRenaming && this.lifetimeChangesAllowed(),
           },
         );
         recordAccepted(
@@ -1307,7 +1170,7 @@ export class Minifier {
    */
   private reenterTransforms(moduleNames: readonly string[]): void {
     const dirty = new Set(moduleNames);
-    while (dirty.size > 0) {
+    do {
       while (dirty.size > 0) {
         const moduleName = dirty.values().next().value;
         if (moduleName === undefined) break;
@@ -1315,7 +1178,8 @@ export class Minifier {
         const rewritten = this.rewriteFunctionsInModule(moduleName);
         const folded = this.foldConstantsAll([moduleName]).size > 0;
         const removed = this.removeUnusedAll([moduleName]).size > 0;
-        if (rewritten || folded || removed) {
+        const simplified = this.simplifyStatementsAll([moduleName]).size > 0;
+        if (rewritten || folded || removed || simplified) {
           dirty.add(moduleName);
         }
       }
@@ -1326,7 +1190,18 @@ export class Minifier {
       this.linkOrder.forEach((name) => {
         if (before.get(name) !== this.moduleResolve.get(name)) dirty.add(name);
       });
-    }
+      // 何度も呼ぶ関数は、呼び出し方に合わせた特殊化が終わってから書き換える。先に
+      // 一部の呼び出しを消すと、残りの呼び出しを特殊化できなくなる。
+      if (
+        dirty.size === 0 &&
+        !this.inlinesRepeatedCalls &&
+        this.gateOpen("functionRewrite") &&
+        this.gateOpen("repeatedInline")
+      ) {
+        this.inlinesRepeatedCalls = true;
+        this.linkOrder.forEach((name) => dirty.add(name));
+      }
+    } while (dirty.size > 0);
   }
 
   private pruneWholeProgramParameters(
@@ -1452,52 +1327,6 @@ export class Minifier {
     );
   }
 
-  private requiresSchedulerSelection(): boolean {
-    if (this.mode.localDeclarationMerging) return true;
-    const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
-    const lifetimeAllowed =
-      !runtime.semantics.debugLocalIntrospection ||
-      this.mode.allowIntrospectionChanges === true;
-    return (
-      lifetimeAllowed &&
-      (this.mode.localDeclarationHoisting || this.mode.tableReadMerging)
-    );
-  }
-
-  private functionRewritesEnabled(): boolean {
-    const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
-    return (
-      (this.mode.parameterPruning ||
-        this.mode.functionInlining ||
-        this.mode.functionSpecialization) &&
-      (!runtime.semantics.debugLocalIntrospection ||
-        this.mode.allowIntrospectionChanges === true)
-    );
-  }
-
-  private functionSpecializationEnabled(): boolean {
-    if (!this.mode.functionSpecialization) return false;
-    const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
-    return (
-      !runtime.semantics.debugLocalIntrospection ||
-      this.mode.allowIntrospectionChanges === true
-    );
-  }
-
-  private fieldFactsEnabled(): boolean {
-    return (
-      this.mode.fieldValuePropagation || this.mode.unusedFieldInitializerRemoval
-    );
-  }
-
-  private fieldRenamesEnabled(): boolean {
-    return this.mode.fieldRenaming;
-  }
-
-  private exportDceEnabled(): boolean {
-    return this.mode.unusedExportRemoval;
-  }
-
   private copyDiagnosticsFrom(minifier: Minifier): void {
     minifier.optimizationDiagnostics.forEach((diagnostic) =>
       this.diagnosticCollector?.record(diagnostic),
@@ -1510,10 +1339,6 @@ export class Minifier {
   }
 
   private adoptVariantState(minifier: Minifier): void {
-    this.identifiersInUse.clear();
-    minifier.identifiersInUse.forEach((name) =>
-      this.identifiersInUse.add(name),
-    );
     copyMap(minifier.moduleSourceText, this.moduleSourceText);
     copyMap(minifier.moduleAST, this.moduleAST);
     copyMap(minifier.moduleNameAndFileName, this.moduleNameAndFileName);
@@ -1522,28 +1347,28 @@ export class Minifier {
     // Adopted variants are complete; their pass callbacks belong to their owner.
     this.modulePasses.clear();
     this.wholeProgramObjectsCache = undefined;
-    copyMap(minifier.renameCache, this.renameCache);
-    this.globalRenames = new Map(minifier.globalRenames);
+    this.names = minifier.names;
+    this.aliasPlan = minifier.aliasPlan;
     copyMap(minifier.moduleMetadata, this.moduleMetadata);
     this.linkedAstGeneration = minifier.linkedAstGeneration;
+    minifier.effectiveGates.forEach((gate) => this.effectiveGates.add(gate));
     this.wholeProgramObjectsValue = minifier.wholeProgramObjectsValue;
     this.wholeProgramFieldsValue = minifier.wholeProgramFieldsValue;
     this.wholeProgramExportsValue = minifier.wholeProgramExportsValue;
     this.wholeProgramFieldRenamesValue = minifier.wholeProgramFieldRenamesValue;
   }
 
-  private recordFinalSchedulerDecision(
+  private recordFinalGateDecision(
+    gate: CostGate,
     decision: "accepted" | "rejected",
     reason:
       "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
   ): void {
     this.diagnosticCollector?.record({
-      pass: "statement-scheduler-final-cost",
+      pass: gate.pass,
       decision,
       reason,
       candidateSize: 1,
-      estimatedByteSavings: byteSavings,
       runtimeProfile: this.mode.runtimeProfile,
       moduleName: this.entryModule,
       sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
@@ -1558,96 +1383,6 @@ export class Minifier {
   ): void {
     this.diagnosticCollector?.record({
       pass: "optimizer-final-cost",
-      decision,
-      reason,
-      candidateSize: 1,
-      estimatedByteSavings: byteSavings,
-      runtimeProfile: this.mode.runtimeProfile,
-      moduleName: this.entryModule,
-      sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
-    });
-  }
-
-  private recordFinalFunctionRewriteDecision(
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
-  ): void {
-    this.diagnosticCollector?.record({
-      pass: "function-rewrite-final-cost",
-      decision,
-      reason,
-      candidateSize: 1,
-      estimatedByteSavings: byteSavings,
-      runtimeProfile: this.mode.runtimeProfile,
-      moduleName: this.entryModule,
-      sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
-    });
-  }
-
-  private recordFinalAggregateSpecializationDecision(
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
-  ): void {
-    this.diagnosticCollector?.record({
-      pass: "aggregate-specialization-final-cost",
-      decision,
-      reason,
-      candidateSize: 1,
-      estimatedByteSavings: byteSavings,
-      runtimeProfile: this.mode.runtimeProfile,
-      moduleName: this.entryModule,
-      sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
-    });
-  }
-
-  private recordFinalFieldFactDecision(
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
-  ): void {
-    this.diagnosticCollector?.record({
-      pass: "constructor-field-final-cost",
-      decision,
-      reason,
-      candidateSize: 1,
-      estimatedByteSavings: byteSavings,
-      runtimeProfile: this.mode.runtimeProfile,
-      moduleName: this.entryModule,
-      sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
-    });
-  }
-
-  private recordFinalExportDceDecision(
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
-  ): void {
-    this.diagnosticCollector?.record({
-      pass: "module-export-dce-final-cost",
-      decision,
-      reason,
-      candidateSize: 1,
-      estimatedByteSavings: byteSavings,
-      runtimeProfile: this.mode.runtimeProfile,
-      moduleName: this.entryModule,
-      sourceRange: [0, fs.readFileSync(this.entryFilePath, "utf8").length],
-    });
-  }
-
-  private recordFinalFieldRenameDecision(
-    decision: "accepted" | "rejected",
-    reason:
-      "final-output-shorter" | "final-output-not-shorter" | "trial-failed",
-    byteSavings?: number,
-  ): void {
-    this.diagnosticCollector?.record({
-      pass: "whole-program-field-rename-final-cost",
       decision,
       reason,
       candidateSize: 1,
@@ -1683,6 +1418,10 @@ export class Minifier {
     return this.printModule(moduleName);
   }
 
+  moduleBody(moduleName: string): readonly Parser.Statement[] {
+    return this.linkedModule(moduleName).ast.body;
+  }
+
   /**
    * requireを式（IIFE）ではなく文として展開できる場合に使う。モジュール本体が
    * 「単一の式を返すreturn文」で終わっている場合のみ結果を返す。それ以外は
@@ -1705,19 +1444,25 @@ export class Minifier {
     ).parseAsStatementsAndFinalExpression();
   }
 
-  /**
-   * 指定モジュールのRenameパス結果を返す。`renameAll`で事前に計算済みの
-   * ものをそのまま返すだけの参照用アクセサ。
-   */
-  getRenameResult(moduleName: string): RenameResult {
-    if (!this.mode.localRenaming && !this.mode.globalRenaming) {
-      return NO_RENAME;
-    }
-    const cached = this.renameCache.get(moduleName);
-    if (!cached) {
-      throw new Error(moduleName + " is not found");
-    }
-    return cached;
+  /** 識別子の新しい名前。変えない場合は`undefined`。 */
+  nameOf(identifier: Parser.Identifier): string | undefined {
+    return this.names?.nameOf(identifier);
+  }
+
+  /** モジュールの本体を持つ関数。呼び出す場所へ展開するなら`undefined`。 */
+  sharedFunctionOf(moduleName: string): Parser.Identifier | undefined {
+    return this.sharedModules?.functionOf(moduleName);
+  }
+
+  /** 式の代わりに出力する別名。 */
+  aliasNameOf(expression: Parser.Expression): string | undefined {
+    const variable = this.aliasPlan?.aliasOf(expression);
+    return variable && this.nameOf(variable);
+  }
+
+  /** `function t:f()`を`function t.f(<名前>)`として出力するとき、その引数の名前。 */
+  explicitSelfOf(fn: Parser.FunctionDeclaration): string | undefined {
+    return this.names?.explicitSelfOf(fn);
   }
 
   getFieldRename(
@@ -1746,114 +1491,205 @@ export class Minifier {
     return metadata;
   }
 
-  /**
-   * Renameパス（#20）: linkOrder（依存されている側が先）の順にモジュールごとの
-   * 短縮名を割り当てる。
-   *
-   * dofileやSLモードのrequireその場展開は、呼び出し元と同じLuaスコープに
-   * 関数で包まずに直接展開されるため、モジュールをまたいで同じ短縮名を
-   * 再利用すると本来無関係な変数同士が衝突しうる（#12）。これを安全に防ぐため、
-   * あるモジュールが実際に使った短縮名は、後続モジュールを処理する前に
-   * `identifiersInUse`（予約名の集合）へ積み増す。これにより短縮名は
-   * プログラム全体で重複しなくなる（モジュール間での再利用による圧縮は
-   * 犠牲になるが、モジュール内でのスコープに基づく再利用は維持される）。
-   */
-  private renameAll() {
-    if (!this.mode.localRenaming && !this.mode.globalRenaming) {
-      return;
-    }
-    this.linkOrder.forEach((moduleName) => {
-      const ast = this.moduleAST.get(moduleName);
-      const resolved = this.moduleResolve.get(moduleName);
-      if (!ast || !resolved) {
-        throw new Error(moduleName + " is not found");
-      }
-      const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
-      const result =
-        this.renameCache.get(moduleName) ??
-        assignRenames(
-          ast,
-          resolved,
-          this.identifiersInUse,
-          this.globalRenames,
-          new Set(
-            resolved.symbols.filter(
-              (symbol) =>
-                this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-                  symbol.declaration,
-                ).keepName,
-            ),
-          ),
-          {
-            allowLocalNameReuse:
-              !runtime.semantics.debugLocalIntrospection ||
-              this.mode.allowIntrospectionChanges === true,
-            renameLocals: this.mode.localRenaming,
-          },
-        );
-      this.renameCache.set(moduleName, result);
-      result.usedNames.forEach((name) => this.identifiersInUse.add(name));
-      this.progress?.tick();
+  /** 出力に現れる順序と入れ子で、全モジュールを1つのプログラムとして見る。 */
+  private linkedProgram(aliases?: AliasPlan): LinkedProgram {
+    return {
+      prelude: aliases?.prelude,
+      aliasOf: aliases && ((expression) => aliases.aliasOf(expression)),
+      entryModule: this.entryModule,
+      expandsRequire: !this.mode.requireWrapper,
+      requireWrapper: this.requireWrapper,
+      moduleOf: (moduleName) => this.linkedModule(moduleName),
+      sameVariables: this.sameVariables(),
+      sharedModules: this.sharedModules,
+    };
+  }
+
+  /** 展開したモジュールの戻り値を受け取るだけの変数。`local f=M`の`f`と`M`。 */
+  private sameVariables(): ReadonlyMap<LocalSymbol, LocalSymbol> | undefined {
+    if (
+      this.mode.requireWrapper ||
+      !this.mode.localInlining ||
+      !this.mode.localRenaming ||
+      !this.lifetimeChangesAllowed()
+    )
+      return undefined;
+    const modules = new Map(
+      this.linkOrder.map((name) => [name, this.linkedModule(name)]),
+    );
+    const metadataOf = new Map<LocalSymbol, SourceMetadata>();
+    modules.forEach(({ resolved }, name) => {
+      const metadata = this.getSourceMetadata(name);
+      resolved.symbols.forEach((symbol) => metadataOf.set(symbol, metadata));
+    });
+    return findSameVariables(modules, (symbol) => {
+      const annotations = metadataOf
+        .get(symbol)
+        ?.annotationsOfIdentifier(symbol.declaration);
+      return (
+        symbol.name !== "_ENV" && !annotations?.keep && !annotations?.keepName
+      );
     });
   }
 
-  /**
-   * Transformパス（#8b, #9）: モジュールごとにASTレベルの最適化を適用する。
-   * computeGlobalRenamesの後・renameAllの前に実行する必要がある（renameは
-   * このパスが確定させた最終的な文構造を前提に短縮名を割り当てるため）。
-   *
-   * 実行順序は 8b（エイリアス挿入）→ #9（local宣言のまとめ上げ）。
-   * 8bが挿入する複数の1変数1式local文は、#9のまとめ上げ対象としてそのまま
-   * 束ねられるため、8bを先に行うことで両者の効果が重なる。
-   *
-   * 8bは新しい識別子ノード（エイリアスの宣言と、書き換えられた参照）を生成する。
-   * これらのノードは元のResolveパス結果には存在しないため、#9のハザード1判定
-   * （「候補文がグループ内で宣言済みの変数を参照していないか」）が正しく働くには、
-   * 8bの直後・#9の直前でResolveパスを再実行しておく必要がある。この順序を
-   * 誤ると、8bがrequire等の頻出グローバルをエイリアス化した際に、そのエイリアス
-   * 宣言自体と「エイリアス経由で呼び出す側」の文を#9が誤って1つのlocal文に
-   * まとめてしまい（エイリアス変数がまだ束縛される前のスコープで参照される形に
-   * なり）、意味が壊れる（要修正が発覚した実例）。
-   */
-  private transformAll() {
-    // Global bindings are shared across linked modules. A name written in one
-    // module is therefore program-owned even when another module only reads it;
-    // treating that reader as an external-global alias candidate can capture
-    // the value before the defining module runs (#102).
-    const programWrittenGlobals = collectProgramWrittenGlobals(
-      this.moduleResolve,
+  /** この変数の宣言を出力しなくてよいか。 */
+  isSameVariable(variable: Parser.Identifier): boolean {
+    const symbol = [...this.moduleResolve.values()]
+      .map((resolved) => resolved.symbolOf(variable))
+      .find((found) => found !== undefined);
+    return (
+      symbol !== undefined && this.sameVariablesForOutput?.has(symbol) === true
     );
-    // globalRenames.keys()は8aが実際にリネームした（=代入もされていた）名前のみ。
-    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、8bのエイリアス化
-    // が誤ってそれらを書き換えてしまわないよう、必ず両方をあわせてexcludeNamesに渡す。
-    const excludeGlobalNames = new Set([
+  }
+
+  private linkedModule(moduleName: string): LinkedModule {
+    const ast = this.moduleAST.get(moduleName);
+    const resolved = this.moduleResolve.get(moduleName);
+    if (!ast || !resolved) throw new Error(moduleName + " is not found");
+    return { ast, resolved };
+  }
+
+  /** 現在のASTに対して、全モジュールのlocalと内部グローバルの名前を決める。 */
+  private assignProgramNames(aliases?: AliasPlan): NameAssignment {
+    const keepNames = new Set<LocalSymbol>();
+    this.moduleResolve.forEach((resolved, moduleName) => {
+      const metadata = this.getSourceMetadata(moduleName);
+      resolved.symbols.forEach((symbol) => {
+        if (metadata.annotationsOfIdentifier(symbol.declaration).keepName)
+          keepNames.add(symbol);
+      });
+    });
+    return assignNames(this.linkedProgram(aliases), {
+      generatedLocals: new Set([
+        ...aliasSymbols(aliases),
+        ...(this.sharedModules?.symbols ?? []),
+        ...(this.requireWrapper?.resolved.symbols ?? []),
+      ]),
+      renameLocals: this.mode.localRenaming,
+      allowLocalNameReuse:
+        this.mode.localNameReuse && this.lifetimeChangesAllowed(),
+      keepNames,
+      renameableGlobals: this.mode.globalRenaming
+        ? collectRenameableGlobals(
+            this.moduleResolve,
+            new Set([
+              // Keep property call spelling for the Stormworks source-layout constraint.
+              ...(this.mode.runtimeProfile === "stormworks"
+                ? ["property"]
+                : []),
+              ...(this.mode.neverRenameGlobals ?? []),
+              ...this.annotationProtectedGlobals(),
+            ]),
+            this.mode.runtimeProfile,
+          )
+        : new Set(),
+      reservedGlobalNames: new Set([...(this.mode.neverRenameGlobals ?? [])]),
+    });
+  }
+
+  private aliasPlanner(): AliasPlanner | undefined {
+    const access = dynamicGlobalAccess(
+      this.moduleResolve.values(),
+      this.mode.runtimeProfile,
+    );
+    const replaceable = access === "replaced";
+    const kinds = new Set<AliasKind>();
+    if (this.gateOpen("globalAlias") && !replaceable) kinds.add("global");
+    if (this.gateOpen("memberAlias") && !replaceable) kinds.add("member");
+    if (this.gateOpen("literalAlias")) kinds.add("literal");
+    if (kinds.size === 0) return undefined;
+
+    // 書き込みのあるグローバルは、先頭で読むと書き込む前の値になる（#102）。
+    // neverRenameGlobalsは代入されていない名前にも及ぶ保護指定なので、必ず含める。
+    const excluded = new Set([
+      ...RESERVED_MODULE_FUNCTION_NAMES,
+      // `-m`で出力する`require`関数が書き込む。
+      "package",
       // Keep property call spelling for the Stormworks source-layout constraint.
       ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
-      ...programWrittenGlobals,
-      ...this.globalRenames.keys(),
+      ...collectProgramWrittenGlobals(this.moduleResolve),
       ...(this.mode.neverRenameGlobals ?? []),
       ...this.annotationProtectedGlobals(),
     ]);
-    // renameAllと同じmodule順・予約名更新で仮Renameを行い、plannerのbyte costを
-    // 実際の出力名長に対する保守的な見積りにする。
-    const plannedIdentifiersInUse = new Set(this.identifiersInUse);
-    this.linkOrder.forEach((moduleName) => {
-      const ast = this.moduleAST.get(moduleName);
-      let resolved = this.moduleResolve.get(moduleName);
-      if (!ast || !resolved) {
-        throw new Error(moduleName + " is not found");
-      }
+    return createAliasPlanner(this.linkedProgram(), {
+      kinds,
+      modules: this.linkOrder.map((name) => this.linkedModule(name)),
+      canAliasGlobal: (name) =>
+        !excluded.has(name) &&
+        (access !== "loaded" || STANDARD_GLOBALS.has(name)),
+      isVerbatimCall: (expression, resolved) =>
+        this.mode.runtimeProfile === "stormworks" &&
+        isPropertyCall(expression, (identifier) =>
+          resolved.isGlobalReference(identifier),
+        ),
+      literalText: (literal) => {
+        if (literal.type === "NumericLiteral")
+          return shortestNumber(literal.raw);
+        if (literal.type !== "StringLiteral") return literal.raw;
+        const rename = this.getFieldRename(literal);
+        return rename ? JSON.stringify(rename.name) : shortestString(literal);
+      },
+      printsAsName: (key) => {
+        if (this.getFieldRename(key)) return true;
+        const name = identifierText(key);
+        return name !== undefined && !isKeyword(name);
+      },
+    });
+  }
 
+  /** ASTを変える処理がすべて終わった後に、別名と名前を決める。 */
+  private chooseNames(): void {
+    this.sharedModules = undefined;
+    this.requireWrapper = this.mode.requireWrapper
+      ? buildRequireWrapper(
+          new Map(
+            this.wrappedModuleNames().map((name) => [
+              name,
+              this.linkedModule(name).ast.body,
+            ]),
+          ),
+        )
+      : undefined;
+    this.chooseAliasesAndNames();
+    if (!this.gateOpen("moduleSharing")) return;
+    // 本体の長さは名前で変わるので、いちど名前を決めてから測る。
+    this.sharedModules = planSharedModules(
+      new Map(this.linkOrder.map((name) => [name, this.linkedModule(name)])),
+      (moduleName) => this.printModule(moduleName).toString().length,
+    );
+    if (!this.sharedModules) return;
+    this.effectiveGates.add("moduleSharing");
+    this.chooseAliasesAndNames();
+  }
+
+  private chooseAliasesAndNames(): void {
+    const { plan, names } = chooseAliases(this.aliasPlanner(), (aliases) =>
+      this.assignProgramNames(aliases),
+    );
+    this.sameVariablesForOutput = this.sameVariables();
+    this.aliasPlan = plan;
+    this.names = names;
+    plan?.kinds.forEach((kind) => this.effectiveGates.add(`${kind}Alias`));
+  }
+
+  private lifetimeChangesAllowed(): boolean {
+    return (
+      !runtimeEnvironmentOf(this.mode.runtimeProfile).semantics
+        .debugLocalIntrospection || this.mode.allowIntrospectionChanges === true
+    );
+  }
+
+  /** Transformパス（#9）: モジュールごとに、文の並びをまとめる。 */
+  private transformAll() {
+    const schedules =
+      this.gateOpen("localMerge") ||
+      this.gateOpen("localHoist") ||
+      this.gateOpen("tableRead");
+    // 文をまとめる損得は名前の長さで変わるので、いまのASTで一度名前を決めておく。
+    const provisionalNames = schedules ? this.assignProgramNames() : undefined;
+    this.linkOrder.forEach((moduleName) => {
+      const { ast } = this.linkedModule(moduleName);
       const passes = this.passesFor(moduleName);
-      if (this.mode.globalAliasing) {
-        passes.run("global-alias", (currentResolve) => {
-          const changed = insertGlobalAliases(ast, currentResolve, {
-            excludeNames: excludeGlobalNames,
-          });
-          return { changed, invalidatesResolve: changed };
-        });
-      }
-      resolved = passes.resolved;
       const runtime = runtimeEnvironmentOf(this.mode.runtimeProfile);
       // This immutable identity includes runtime, assumptions and analysis policy.
       const optimizerPolicy = Object.freeze({
@@ -1871,49 +1707,7 @@ export class Minifier {
       const optimizerAnalysis = () => passes.optimizerAnalysis(optimizerPolicy);
       const localResources = analyzeLocalResourceUsage(ast);
 
-      const lifetimeChangesAllowed =
-        !runtime.semantics.debugLocalIntrospection ||
-        this.mode.allowIntrospectionChanges === true;
-      const localNameReuseEnabled =
-        this.mode.localNameReuse && lifetimeChangesAllowed;
-      const keepNames = new Set(
-        resolved.symbols.filter(
-          (symbol) =>
-            this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-              symbol.declaration,
-            ).keepName,
-        ),
-      );
-      if (
-        this.schedulerVariant !== "baseline" &&
-        (this.mode.localDeclarationMerging ||
-          (lifetimeChangesAllowed &&
-            (this.mode.localDeclarationHoisting || this.mode.tableReadMerging)))
-      ) {
-        const provisionalAnalysis =
-          !this.mode.localRenaming && !this.mode.globalRenaming
-            ? undefined
-            : optimizerAnalysis();
-        const provisionalRenames =
-          !this.mode.localRenaming && !this.mode.globalRenaming
-            ? NO_RENAME
-            : assignRenames(
-                ast,
-                resolved,
-                plannedIdentifiersInUse,
-                this.globalRenames,
-                keepNames,
-                {
-                  allowLocalNameReuse: localNameReuseEnabled,
-                  renameLocals: this.mode.localRenaming,
-                  analysis: provisionalAnalysis
-                    ? {
-                        facts: provisionalAnalysis.facts,
-                        liveness: provisionalAnalysis.symbolLiveness,
-                      }
-                    : undefined,
-                },
-              );
+      if (schedules) {
         passes.run("statement-scheduler", (currentResolve) => {
           const analysis = optimizerAnalysis();
           analysis.interprocedural.diagnostics.forEach((diagnostic) =>
@@ -1947,16 +1741,14 @@ export class Minifier {
             facts: analysis.facts,
             dataflow: analysis.statementDataflow,
             outputNameLengthOf: (symbol) =>
-              (provisionalRenames.nameOf(symbol.declaration) ?? symbol.name)
+              (provisionalNames?.nameOf(symbol.declaration) ?? symbol.name)
                 .length,
             preserveRequireSplice: !this.mode.requireWrapper,
-            enableLocalPacking:
-              lifetimeChangesAllowed && this.mode.localDeclarationHoisting,
-            enableLexicalLocalMerge: this.mode.localDeclarationMerging,
-            tableEffects:
-              lifetimeChangesAllowed && this.mode.tableReadMerging
-                ? analysis.tableEffects
-                : undefined,
+            enableLocalPacking: this.gateOpen("localHoist"),
+            enableLexicalLocalMerge: this.gateOpen("localMerge"),
+            tableEffects: this.gateOpen("tableRead")
+              ? analysis.tableEffects
+              : undefined,
             dirtyGranularity: !this.mode.fieldSensitiveTableEffects
               ? "table"
               : "static-key",
@@ -1996,72 +1788,7 @@ export class Minifier {
         });
       }
 
-      resolved = passes.resolved;
-      if (this.mode.localRenaming || this.mode.globalRenaming) {
-        const finalKeepNames = new Set(
-          resolved.symbols.filter(
-            (symbol) =>
-              this.getSourceMetadata(moduleName).annotationsOfIdentifier(
-                symbol.declaration,
-              ).keepName,
-          ),
-        );
-        // plannedIdentifiersInUse advances in the same link order as renameAll.
-        // Cache this final-generation result so Print does not rebuild the same
-        // facts, CFG, liveness, graph, and binding proof a second time.
-        const finalRename = assignRenames(
-          ast,
-          resolved,
-          plannedIdentifiersInUse,
-          this.globalRenames,
-          finalKeepNames,
-          {
-            allowLocalNameReuse: localNameReuseEnabled,
-            renameLocals: this.mode.localRenaming,
-            analysis: {
-              facts: optimizerAnalysis().facts,
-              liveness: optimizerAnalysis().symbolLiveness,
-            },
-          },
-        );
-        this.renameCache.set(moduleName, finalRename);
-        finalRename.usedNames.forEach((name) =>
-          plannedIdentifiersInUse.add(name),
-        );
-      }
       this.progress?.tick();
-    });
-  }
-
-  /**
-   * #8aのGlobal Renameパス: リンクされた全モジュールを横断して、代入されている
-   * グローバル（neverRenameGlobalsに含まれるものを除く）に短縮名を割り当てる。
-   * グローバルは1つのランタイム束縛をモジュール間で共有するため、この判定・採番は
-   * renameAll（モジュールごとに独立して行うローカルのリネーム）より前に、
-   * 一度だけ行う必要がある。
-   *
-   * 選ばれた短縮名はrenameAllの前にidentifiersInUseへ予約し、元の長い名前の予約は
-   * 解除する（もう出力に現れないため）。順序を誤ると、
-   * ローカルの短縮名がグローバルの新しい短縮名と衝突しうる。
-   */
-  private computeGlobalRenames() {
-    if (!this.mode.globalRenaming) {
-      return;
-    }
-    const neverRename = new Set([
-      // Keep property call spelling for the Stormworks source-layout constraint.
-      ...(this.mode.runtimeProfile === "stormworks" ? ["property"] : []),
-      ...(this.mode.neverRenameGlobals ?? []),
-      ...this.annotationProtectedGlobals(),
-    ]);
-    this.globalRenames = classifyAndRenameGlobals(
-      this.moduleResolve,
-      neverRename,
-      this.identifiersInUse,
-    );
-    this.globalRenames.forEach((shortName, originalName) => {
-      this.identifiersInUse.add(shortName);
-      this.identifiersInUse.delete(originalName);
     });
   }
 
@@ -2123,58 +1850,134 @@ export class Minifier {
    * 宣言はこのパス自身では消さず、直後に実行される（既定で有効な）未使用ローカル
    * 削除に任せる。
    */
+  /** 1つのモジュールの中で、定数式の計算と定数localの伝搬を変化が無くなるまで行う。 */
+  private foldLocalConstants(moduleName: string, passName: string): void {
+    const evaluateExpressions = this.gateOpen("constantEvaluation");
+    const propagateLocals =
+      this.gateOpen("constantPropagation") &&
+      this.mode.localConstantPropagation;
+    const ast = this.moduleAST.get(moduleName);
+    if (!ast) throw new Error(moduleName + " is not found");
+    if (!evaluateExpressions && !propagateLocals) return;
+    const passes = this.passesFor(moduleName);
+    passes.runUntilStable(passName, (resolved) => {
+      const result = foldConstants(
+        ast,
+        resolved,
+        this.getSourceMetadata(moduleName),
+        passes.analysis(
+          OPTIMIZER_FACTS_CACHE_KEY,
+          analyzeOptimizerFactsAtGeneration,
+        ),
+        { evaluateExpressions, propagateLocals },
+      );
+      if (result.evaluated) this.effectiveGates.add("constantEvaluation");
+      if (result.propagated) this.effectiveGates.add("constantPropagation");
+      const changed = result.evaluated || result.propagated;
+      return { changed, invalidatesResolve: changed };
+    });
+  }
+
   private foldConstantsAll(
     moduleNames: readonly string[] = this.linkOrder,
   ): Set<string> {
     const changedModules = new Set<string>();
     if (
-      !this.mode.constantExpressionEvaluation &&
-      !this.mode.localConstantPropagation &&
-      !this.mode.interproceduralConstantPropagation
+      !this.gateOpen("constantEvaluation") &&
+      !this.gateOpen("constantPropagation")
     )
       return changedModules;
     moduleNames.forEach((moduleName) => {
       const ast = this.moduleAST.get(moduleName);
-      const resolved = this.moduleResolve.get(moduleName);
-      if (!ast || !resolved) throw new Error(moduleName + " is not found");
+      if (!ast) throw new Error(moduleName + " is not found");
       const passes = this.passesFor(moduleName);
       const generationBefore = passes.astGeneration;
-      if (this.mode.interproceduralConstantPropagation)
+      if (
+        this.gateOpen("constantPropagation") &&
+        this.mode.interproceduralConstantPropagation
+      )
         passes.run("interprocedural-constants", () => {
           const analysis = passes.optimizerAnalysis();
           const changed = propagateInterproceduralConstants(
             ast,
             analysis.interprocedural,
           );
+          if (changed) this.effectiveGates.add("constantPropagation");
           return { changed, invalidatesResolve: changed };
         });
-      if (
-        this.mode.constantExpressionEvaluation ||
-        this.mode.localConstantPropagation
-      )
-        passes.runUntilStable("fold-constants", (currentResolve) => {
-          const facts = passes.analysis(
-            OPTIMIZER_FACTS_CACHE_KEY,
-            analyzeOptimizerFactsAtGeneration,
-          );
-          const changed = foldConstants(
-            ast,
-            currentResolve,
-            this.getSourceMetadata(moduleName),
-            facts,
-            {
-              evaluateExpressions: this.mode.constantExpressionEvaluation,
-              propagateLocals: this.mode.localConstantPropagation,
-            },
-          );
-          return { changed, invalidatesResolve: changed };
-        });
+      this.foldLocalConstants(moduleName, "fold-constants");
       if (passes.astGeneration > generationBefore) {
         changedModules.add(moduleName);
       }
       this.progress?.tick();
     });
     return changedModules;
+  }
+
+  /** 一度だけ使うlocalと、書かなくてよいキーワードを減らす。 */
+  private simplifyStatementsAll(
+    moduleNames: readonly string[] = this.linkOrder,
+  ): Set<string> {
+    const lifetimesCanChange = this.lifetimeChangesAllowed();
+    const inlines = this.mode.localInlining && lifetimesCanChange;
+    const changedModules = new Set<string>();
+    if (!inlines && !this.mode.blockSimplification) return changedModules;
+    const stability = inlines ? this.globalStability() : undefined;
+    moduleNames.forEach((moduleName) => {
+      const { ast } = this.linkedModule(moduleName);
+      const metadata = this.getSourceMetadata(moduleName);
+      const passes = this.passesFor(moduleName);
+      const generationBefore = passes.astGeneration;
+      if (this.mode.blockSimplification)
+        passes.runUntilStable("simplify-blocks", (resolved) => {
+          const changed = simplifyBlocks(ast, resolved, metadata, {
+            canExtendLocals: this.mode.localRenaming && lifetimesCanChange,
+          });
+          return { changed, invalidatesResolve: changed };
+        });
+      if (stability)
+        passes.runUntilStable("inline-locals", (resolved) => {
+          const changed = inlineLocals(ast, resolved, metadata, stability);
+          return { changed, invalidatesResolve: changed };
+        });
+      if (passes.astGeneration > generationBefore)
+        changedModules.add(moduleName);
+    });
+    return changedModules;
+  }
+
+  /** 実行中に差し替わらないグローバルと、中の関数も差し替わらないテーブルを調べる。 */
+  private globalStability(): GlobalStability {
+    const resolves = [...this.moduleResolve.values()];
+    const canChange =
+      dynamicGlobalAccess(resolves, this.mode.runtimeProfile) !== "none";
+    const written = collectProgramWrittenGlobals(this.moduleResolve);
+    const isStableGlobal = (name: string) => !canChange && !written.has(name);
+    const usedAsValue = new Set<string>();
+    if (this.mode.runtimeProfile === "stormworks")
+      this.moduleAST.forEach((_, moduleName) => {
+        this.passesFor(moduleName)
+          .analysis(GLOBALS_USED_AS_VALUE, (ast, resolved, generation) => ({
+            generation,
+            names: collectGlobalsUsedAsValue(ast, resolved),
+          }))
+          .names.forEach((name) => usedAsValue.add(name));
+      });
+    return {
+      isStableGlobal,
+      isStableLibrary: (name) =>
+        this.mode.runtimeProfile === "stormworks" &&
+        isStableGlobal(name) &&
+        !usedAsValue.has(name),
+      hasMetatables:
+        this.mode.runtimeProfile !== "stormworks" ||
+        canChange ||
+        resolves.some(({ globals }) =>
+          ["setmetatable", "getmetatable", "debug"].some((name) =>
+            globals.has(name),
+          ),
+        ),
+    };
   }
 
   private removeUnusedAll(
@@ -2238,15 +2041,6 @@ export class Minifier {
     return changedModules;
   }
 
-  private rebuildIdentifiersInUse(): void {
-    this.identifiersInUse.clear();
-    this.moduleResolve.forEach((resolved) => {
-      resolved.globals.forEach((binding) =>
-        this.identifiersInUse.add(binding.name),
-      );
-    });
-  }
-
   /**
    * エントリファイルから到達可能な全モジュールをASTレベルで解決するLinkパス（#18）。
    * - ファイルごとのパースは一度だけ行う（同一モジュールの多重require/dofileの重複排除）
@@ -2282,6 +2076,7 @@ export class Minifier {
         }
         const sourceText = fs.readFileSync(fullResolvePath).toString();
         const ast = Parser.parse(sourceText, this.luaParseSettings) as Chunk;
+        markTruncatedExpressions(ast, sourceText);
         input = {
           sourceText,
           ast,
@@ -2341,20 +2136,25 @@ export class Minifier {
     return targets;
   }
 
-  private printModuleWithRequireWrapper(): SourceNode {
+  /** `-m`で、`require`関数の中に置くモジュール。 */
+  private wrappedModuleNames(): string[] {
     const targets = this.collectRequireTargets();
-    const moduleNames = this.linkOrder.filter(
+    return this.linkOrder.filter(
       (moduleName) =>
         moduleName !== this.entryModule && targets.has(moduleName),
     );
-    const wrapperAst = buildRequireWrapperAst(moduleNames);
+  }
+
+  private printProgram(): SourceNode {
     const entryAst = this.moduleAST.get(this.entryModule);
     const entryFileName = this.moduleNameAndFileName.get(this.entryModule);
     if (!entryAst || !entryFileName) {
       throw new Error(this.entryModule + " is not found");
     }
     const statements: GeneratedStatement[] = [
-      wrapperAst,
+      ...(this.aliasPlan?.prelude.ast.body ?? []),
+      ...(this.requireWrapper?.ast.body ?? []),
+      ...(this.sharedModules?.declarations ?? []),
       { type: "ModuleSplice", moduleName: this.entryModule },
     ];
     return new MinifyFile(

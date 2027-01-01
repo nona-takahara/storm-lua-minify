@@ -5,11 +5,18 @@
 import Parser, { Comment } from "luaparse";
 import { SourceNode } from "source-map";
 import { Minifier, MinifierMode } from "./minifier";
-import { staticStringArgument } from "./linker";
+import { matchModuleCall } from "./linker";
+import { bareRequireExpansion, finalReturnOf } from "./programWalk";
+import { walkExpression } from "./astWalk";
 import { KeywordLocator } from "./keywordLocator";
-import { originalNameOf } from "./transform";
 import { isPreservedComment } from "./sourceMetadata";
 import { GeneratedStatement } from "./generatedAst";
+import {
+  identifierText,
+  shortestNumber,
+  shortestString,
+} from "./shortestLiteral";
+import { isTruncated } from "./truncatedCall";
 
 export type Chunk = Parser.Chunk & {
   globals?: (Parser.Base<"Identifer"> & {
@@ -47,61 +54,12 @@ const PRECEDENCE: Record<string, number> = {
   "^": 14,
 };
 
-export const IDENTIFIER_PARTS = [
-  "a",
-  "b",
-  "c",
-  "d",
-  "e",
-  "f",
-  "g",
-  "h",
-  "i",
-  "j",
-  "k",
-  "l",
-  "m",
-  "n",
-  "o",
-  "p",
-  "q",
-  "r",
-  "s",
-  "t",
-  "u",
-  "v",
-  "w",
-  "x",
-  "y",
-  "z",
-  "A",
-  "B",
-  "C",
-  "D",
-  "E",
-  "F",
-  "G",
-  "H",
-  "I",
-  "J",
-  "K",
-  "L",
-  "M",
-  "N",
-  "O",
-  "P",
-  "Q",
-  "R",
-  "S",
-  "T",
-  "U",
-  "V",
-  "W",
-  "X",
-  "Y",
-  "Z",
-  "_",
-];
+/**
+ * 名前に使う文字を、先に使う順に並べたもの。`a`から`f`は16進数の数字とも読めて、
+ * 数値の直後に置くと区切りが要る（`1 a=2`）ので、最後に回す。
+ */
+export const IDENTIFIER_PARTS =
+  "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZ_abcdefABCDEF";
 
 function wrapArray<T>(obj: T | T[]): T[] {
   if (Array.isArray(obj)) {
@@ -157,65 +115,23 @@ export function isKeyword(id: string) {
   return false;
 }
 
-// 末尾が16進整数リテラル（0x/0Xの後に16進数字が1つ以上続く）かどうか。
-// a〜fは識別子の文字集合とも重なるため、isNeedSeparatorのalpha分岐だけでは
-// 区別できない（#53）。
-const HEX_INT_LITERAL_TAIL = /0[xX][0-9a-fA-F]+$/;
-
-function isNeedSeparator(a: string, b: string) {
-  const lastCharA = a.slice(-1);
-  const firstCharB = b.charAt(0);
-
-  const regexAlphaUnderscore = /[a-zA-Z_]/;
-  const regexAlphaNumUnderscore = /[a-zA-Z0-9_]/;
-  const regexDigits = /[0-9]/;
-
-  if (lastCharA == "" || firstCharB == "") {
-    return false;
-  }
-  if (regexAlphaUnderscore.test(lastCharA)) {
-    if (regexAlphaNumUnderscore.test(firstCharB)) {
-      // e.g. `while` + `1`
-      // e.g. `local a` + `local b`
-      return true;
-    }
-    if (firstCharB == "." && HEX_INT_LITERAL_TAIL.test(a)) {
-      // e.g. `0xff` + `..` : 16進の浮動小数点(`0xff.8`)も読めてしまうため、
-      // 続く`.`をそのまま出すと`0xff.`まで数値として読まれ、10進では起きない
-      // 区切り落ち（malformed number）になる（#53）。
-      return true;
-    }
-    // e.g. `not` + `(2>3 or 3<2)`
-    // e.g. `x` + `^`
-    return false;
-  }
-  if (regexDigits.test(lastCharA)) {
-    if (
-      firstCharB == "(" ||
-      !(firstCharB == "." || regexAlphaUnderscore.test(firstCharB))
-    ) {
-      // e.g. `1` + `+`
-      // e.g. `1` + `==`
-      return false;
-    } else {
-      // e.g. `1` + `..`
-      // e.g. `1` + `and`
-      return true;
-    }
-  }
-  if (lastCharA == firstCharB && lastCharA == "-") {
-    // e.g. `1-` + `-2`
-    return true;
-  }
-  const secondLastCharA = a.slice(-2, -1);
-  if (
-    lastCharA == "." &&
-    secondLastCharA != "." &&
-    regexAlphaNumUnderscore.test(firstCharB)
-  ) {
-    // e.g. `1.` + `print`
-    return true;
-  }
+/**
+ * 隣り合う2つのトークンの間に区切りが要るか。`left`は直前のトークン全体、
+ * `right`は直後のトークンを渡す。
+ */
+function isNeedSeparator(left: string, right: string): boolean {
+  if (left === "" || right === "") return false;
+  const next = right.charAt(0);
+  // 数値の続きとして読まれる文字だけを離す。Lua 5.3は、指数・16進数字・小数点が
+  // 続く限り1つの数値として読むので、`1then`や`1or`には区切りが要らない。
+  // `0`の直後の`x`は、16進数の始まりになる。
+  if (left === "0" && /[xX]/.test(next)) return true;
+  if (/^\.?[0-9]/.test(left))
+    return (/^0[xX]/.test(left) ? /[0-9a-fA-F.pP]/ : /[0-9a-fA-F.]/).test(next);
+  if (/[A-Za-z0-9_]$/.test(left)) return /[A-Za-z0-9_]/.test(next);
+  // `a- -b`がコメントに、`a.. .5`や`a.. ...`が別の記号になるのを防ぐ。
+  if (left.endsWith("-")) return next === "-";
+  if (left.endsWith("..")) return next === ".";
   return false;
 }
 
@@ -238,19 +154,41 @@ function whitespaceOf(...values: (string | SourceNode)[]): " " | "\n" {
   return "\n";
 }
 
+type Printed = string | SourceNode;
+
+/**
+ * 出力の端にあるトークンを返す。区切りの要否は境界の2トークンだけで決まるので、
+ * 木全体を文字列へ直さず、端の葉だけをたどる。
+ */
+function edgeToken(
+  printed: Printed | readonly Printed[],
+  edge: "first" | "last",
+): string {
+  if (typeof printed === "string") return printed;
+  const children: readonly Printed[] =
+    printed instanceof SourceNode ? printed.children : printed;
+  for (let offset = 0; offset < children.length; offset++) {
+    const child =
+      children[edge === "first" ? offset : children.length - 1 - offset];
+    const token = edgeToken(child, edge);
+    if (token !== "") return token;
+  }
+  return "";
+}
+
+function needsSeparator(
+  left: Printed | readonly Printed[],
+  right: Printed | readonly Printed[],
+): boolean {
+  return isNeedSeparator(edgeToken(left, "last"), edgeToken(right, "first"));
+}
+
 function addWithSeparator(
   val: SourceNode,
   adding: (string | SourceNode)[] | SourceNode | string,
   separator = whitespaceOf(val),
 ) {
-  if (
-    isNeedSeparator(
-      val.toString(),
-      wrapArray(adding)
-        .map((p) => p.toString())
-        .join(),
-    )
-  ) {
+  if (needsSeparator(val, adding)) {
     val.add(separator);
   }
   val.add(adding);
@@ -262,14 +200,7 @@ function prependWithSeparator(
   prepending: (string | SourceNode)[] | SourceNode | string,
   separator = whitespaceOf(val),
 ) {
-  if (
-    isNeedSeparator(
-      wrapArray(prepending)
-        .map((p) => p.toString())
-        .join(),
-      val.toString(),
-    )
-  ) {
+  if (needsSeparator(prepending, val)) {
     val.prepend(separator);
   }
   val.prepend(prepending);
@@ -281,7 +212,43 @@ function insertSeparator(
   b: string | SourceNode,
   separator = whitespaceOf(a, b),
 ) {
-  return isNeedSeparator(a.toString(), b.toString()) ? separator : undefined;
+  return needsSeparator(a, b) ? separator : undefined;
+}
+
+/**
+ * 文を並べる。`(`で始まる文を式の直後に置くと、直前の式への呼び出しとして
+ * 読まれるため、その境界にだけ`;`を入れる。
+ */
+function addStatement(
+  result: SourceNode,
+  statement: SourceNode,
+  startsWithParenthesis = edgeToken(statement, "first").startsWith("("),
+) {
+  const before = edgeToken(result, "last");
+  if (
+    startsWithParenthesis &&
+    /[\w)\]}"']$/.test(before) &&
+    !/(?:^|\W)(?:end|break)$/.test(before)
+  )
+    result.add(";");
+  addWithSeparator(result, statement, "\n");
+}
+
+/** `property.getText("...")`など、ゲームがソースから読み取る呼び出しか。 */
+export function isPropertyCall(
+  expression: Parser.Expression,
+  isGlobal: (identifier: Parser.Identifier) => boolean,
+): boolean {
+  return (
+    (expression.type === "CallExpression" ||
+      expression.type === "TableCallExpression" ||
+      expression.type === "StringCallExpression") &&
+    (expression.base.type === "MemberExpression" ||
+      expression.base.type === "IndexExpression") &&
+    expression.base.base.type === "Identifier" &&
+    expression.base.base.name === "property" &&
+    isGlobal(expression.base.base)
+  );
 }
 
 export class MinifyFile {
@@ -334,14 +301,8 @@ export class MinifyFile {
   parseAsStatementsAndFinalExpression():
     { statements: SourceNode; finalExpression: SourceNode } | undefined {
     const body = this.ast.body;
-    const last = body[body.length - 1];
-    if (
-      !last ||
-      last.type !== "ReturnStatement" ||
-      last.arguments.length !== 1
-    ) {
-      return undefined;
-    }
+    const last = finalReturnOf(body);
+    if (!last) return undefined;
 
     const statements = this.formatStatementList(body.slice(0, -1));
 
@@ -485,7 +446,8 @@ export class MinifyFile {
             "\n",
           ]);
         });
-      statementNode.add(this.formatStatement(statement));
+      const formatted = this.formatStatement(statement);
+      statementNode.add(formatted);
       (sourceStatement ? metadata.trailingOf(sourceStatement) : [])
         .filter(isPreservedComment)
         .forEach((comment) => {
@@ -496,7 +458,11 @@ export class MinifyFile {
             "\n",
           ]);
         });
-      addWithSeparator(result, statementNode, "\n");
+      addStatement(
+        result,
+        statementNode,
+        edgeToken(formatted, "first").startsWith("("),
+      );
     });
     return result;
   }
@@ -521,10 +487,12 @@ export class MinifyFile {
       return undefined;
     }
 
-    const moduleRef = this.matchModuleCallExpression(statement.init[0]);
+    const moduleRef = matchModuleCall(statement.init[0]);
     if (!moduleRef || moduleRef.kind !== "require") {
       return undefined;
     }
+
+    if (this.minifier.sharedFunctionOf(moduleRef.moduleName)) return undefined;
 
     const spliced = this.minifier.splitModuleForStatementSplice(
       moduleRef.moduleName,
@@ -541,10 +509,14 @@ export class MinifyFile {
 
     const result = this.sourceNodeHelper(statement, []);
     addWithSeparator(result, spliced.statements);
+    if (isLocal && this.minifier.isSameVariable(target as Parser.Identifier))
+      return result;
     if (isLocal) {
       addWithSeparator(result, "local");
+      addWithSeparator(result, targetNode);
+    } else {
+      addStatement(result, targetNode);
     }
-    addWithSeparator(result, targetNode);
     addWithSeparator(result, "=");
     addWithSeparator(result, spliced.finalExpression);
     return result;
@@ -564,20 +536,22 @@ export class MinifyFile {
     if (this.mode.requireWrapper) {
       return undefined;
     }
-    const moduleRef = this.matchModuleCallExpression(expr);
+    const moduleRef = matchModuleCall(expr);
     if (!moduleRef || moduleRef.kind !== "require") {
       return undefined;
     }
-    // 戻り値を使わないrequireでは、依存モジュール末尾のreturn式も不要になる。
-    // return文ごと展開すると呼び出し元を途中でreturnし、後続文がある場合は
-    // 構文上も不正になるため、分離可能なら副作用を持つ先行文だけを出力する。
-    const spliced = this.minifier.splitModuleForStatementSplice(
-      moduleRef.moduleName,
+    // `return`をそのまま展開すると、呼び出し元まで終わらせてしまう。
+    const { moduleName } = moduleRef;
+    if (this.minifier.sharedFunctionOf(moduleName)) return undefined;
+    const expansion = bareRequireExpansion(
+      this.minifier.moduleBody(moduleName),
     );
-    if (spliced) {
-      return spliced.statements;
-    }
-    return this.minifier.printModuleInline(moduleRef.moduleName);
+    if (expansion.kind === "function") return undefined;
+    const spliced = this.minifier.splitModuleForStatementSplice(moduleName);
+    if (!spliced) return this.minifier.printModuleInline(moduleName);
+    if (expansion.value)
+      addStatement(spliced.statements, spliced.finalExpression);
+    return spliced.statements;
   }
 
   private formatStatement(statement: GeneratedStatement): SourceNode {
@@ -595,12 +569,11 @@ export class MinifyFile {
     }
     if (statement.type == "AssignmentStatement") {
       // left-hand side
-      const variables = statement.variables
-        .map((variable) => [this.formatExpression(variable), ","])
-        .flat();
-      const inits = statement.init
-        .map((init) => [this.formatExpression(init), ","])
-        .flat();
+      const variables = this.formatExpressionList(statement.variables);
+      const inits = this.formatExpressionList(
+        statement.init,
+        statement.variables.length,
+      );
 
       const result = this.sourceNodeHelper(
         statement,
@@ -613,9 +586,7 @@ export class MinifyFile {
       );
       return result;
     } else if (statement.type == "LocalStatement") {
-      const variables = statement.variables
-        .map((variable) => [this.formatExpression(variable), ","])
-        .flat();
+      const variables = this.formatExpressionList(statement.variables);
       const result = this.sourceNodeHelper(statement, "local");
       addWithSeparator(
         result,
@@ -623,9 +594,10 @@ export class MinifyFile {
       );
 
       if (statement.init.length) {
-        const inits = statement.init
-          .map((init) => [this.formatExpression(init), ","])
-          .flat();
+        const inits = this.formatExpressionList(
+          statement.init,
+          statement.variables.length,
+        );
 
         addWithSeparator(result, "=");
         addWithSeparator(
@@ -683,9 +655,7 @@ export class MinifyFile {
     } else if (statement.type == "ReturnStatement") {
       const result = this.sourceNodeHelper(statement, "return");
       if (statement.arguments.length) {
-        const returns = statement.arguments
-          .map((argument) => [this.formatExpression(argument), ","])
-          .flat();
+        const returns = this.formatExpressionList(statement.arguments);
         addWithSeparator(result, returns.slice(0, -1));
       }
       return result;
@@ -711,10 +681,24 @@ export class MinifyFile {
       if (statement.isLocal) {
         addWithSeparator(result, "function");
       }
+      const explicitSelf = this.minifier.explicitSelfOf(statement);
       if (statement.identifier) {
-        addWithSeparator(result, this.formatExpression(statement.identifier));
+        addWithSeparator(
+          result,
+          this.formatExpression(
+            explicitSelf !== undefined &&
+              statement.identifier.type === "MemberExpression"
+              ? { ...statement.identifier, indexer: "." }
+              : statement.identifier,
+          ),
+        );
       }
       addWithSeparator(result, "(");
+      if (explicitSelf !== undefined)
+        addWithSeparator(result, [
+          this.sourceNodeHelper(statement, explicitSelf, "self"),
+          ...(statement.parameters.length ? [","] : []),
+        ]);
 
       if (statement.parameters.length) {
         const parameters = statement.parameters
@@ -740,9 +724,7 @@ export class MinifyFile {
       const variables = statement.variables
         .map((variable) => [this.generateIdentifier(variable), ","])
         .flat();
-      const iterators = statement.iterators
-        .map((iterator) => [this.formatExpression(iterator), ","])
-        .flat();
+      const iterators = this.formatExpressionList(statement.iterators);
       addWithSeparator(result, variables.slice(0, -1));
       addWithSeparator(result, "in");
       addWithSeparator(result, iterators.slice(0, -1));
@@ -796,31 +778,42 @@ export class MinifyFile {
     }
   }
 
-  /*function joinStatements(a: string | SourceNode, b: string | SourceNode, separator = " ") {
-    return isNeedSeparator(a.toString(), b.toString()) ? a.toString() + separator + b.toString() : a.toString() + b.toString();
-}*/
-
   private formatExpression(
     expression: Parser.Expression,
     argOptions?: ExpressionOptoions,
   ): SourceNode {
+    const alias = this.minifier.aliasNameOf(expression);
+    if (alias)
+      return this.sourceNodeHelper(
+        expression,
+        alias,
+        expression.type === "Identifier" ? expression.name : undefined,
+      );
+    const verbatim = this.isStormworksPropertyCall(expression);
+    if (verbatim)
+      walkExpression(expression, {
+        onExpression: (part) => this.verbatimExpressions.add(part),
+      });
     const result = this.formatExpressionInner(expression, argOptions);
-    if (
-      this.mode.runtimeProfile === "stormworks" &&
-      (expression.type === "CallExpression" ||
-        expression.type === "TableCallExpression" ||
-        expression.type === "StringCallExpression") &&
-      (expression.base.type === "MemberExpression" ||
-        expression.base.type === "IndexExpression") &&
-      expression.base.base.type === "Identifier" &&
-      expression.base.base.name === "property" &&
-      this.minifier.isGlobalReference(this.moduleName, expression.base.base)
-    ) {
+    if (verbatim) {
       // A newline before every API call also separates calls within one expression
       // and nested calls. Keep it in the SourceNode tree for maps and byte costs.
       return this.sourceNodeHelper(undefined, ["\n", result]);
     }
     return result;
+  }
+
+  /** 元のソースと同じ表記で出す式。 */
+  private readonly verbatimExpressions = new WeakSet<Parser.Expression>();
+
+  /** Stormworks reads these calls from the source text, so their form is fixed. */
+  private isStormworksPropertyCall(expression: Parser.Expression): boolean {
+    return (
+      this.mode.runtimeProfile === "stormworks" &&
+      isPropertyCall(expression, (identifier) =>
+        this.minifier.isGlobalReference(this.moduleName, identifier),
+      )
+    );
   }
 
   private formatExpressionInner(
@@ -837,9 +830,15 @@ export class MinifyFile {
             JSON.stringify(fieldRename.name),
             fieldRename.originalName,
           )
-        : this.sourceNodeHelper(expression, expression.raw);
+        : this.sourceNodeHelper(
+            expression,
+            this.verbatimExpressions.has(expression)
+              ? expression.raw
+              : shortestString(expression),
+          );
+    } else if (expression.type == "NumericLiteral") {
+      return this.sourceNodeHelper(expression, shortestNumber(expression.raw));
     } else if (
-      expression.type == "NumericLiteral" ||
       expression.type == "BooleanLiteral" ||
       expression.type == "NilLiteral" ||
       expression.type == "VarargLiteral"
@@ -879,8 +878,9 @@ export class MinifyFile {
         currentPrecedence < options.precedence ||
         (currentPrecedence == options.precedence &&
           associativity != options.direction &&
-          options.parent != "+" &&
-          !(options.parent == "*" && (operator == "/" || operator == "*")))
+          // 短絡評価だけは、どちらに結合しても評価順も結果も同じになる。
+          // `+`や`*`は、浮動小数点では結合の順で結果が変わるため括弧を残す。
+          expression.type != "LogicalExpression")
       ) {
         return this.sourceNodeHelper(
           expression,
@@ -938,16 +938,26 @@ export class MinifyFile {
       }
       return result;
     } else if (expression.type == "CallExpression") {
-      const moduleRef = this.matchModuleCallExpression(expression);
+      const moduleRef = matchModuleCall(expression);
       if (moduleRef) {
         const replacement = this.formatModuleReference(expression, moduleRef);
         if (replacement) {
           return replacement;
         }
       }
-      const args = expression.arguments
-        .map((arg) => [this.formatExpression(arg), ","])
-        .flat();
+      const only =
+        expression.arguments.length === 1 ? expression.arguments[0] : undefined;
+      if (
+        (only?.type === "StringLiteral" ||
+          only?.type === "TableConstructorExpression") &&
+        !this.minifier.aliasNameOf(only) &&
+        !this.verbatimExpressions.has(expression)
+      )
+        return this.sourceNodeHelper(expression, [
+          this.formatBase(expression.base),
+          this.formatExpression(only),
+        ]);
+      const args = this.formatExpressionList(expression.arguments);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
         "(",
@@ -956,27 +966,37 @@ export class MinifyFile {
       ]);
     } else if (expression.type == "TableCallExpression") {
       return this.sourceNodeHelper(expression, [
-        this.formatExpression(expression.base),
+        this.formatBase(expression.base),
         this.formatExpression(expression.arguments),
       ]);
     } else if (expression.type == "StringCallExpression") {
-      const moduleRef = this.matchModuleCallExpression(expression);
+      const moduleRef = matchModuleCall(expression);
       if (moduleRef) {
         const replacement = this.formatModuleReference(expression, moduleRef);
         if (replacement) {
           return replacement;
         }
       }
-      return this.sourceNodeHelper(expression, [
-        this.formatExpression(expression.base),
-        this.formatExpression(expression.argument),
-      ]);
-    } else if (expression.type == "IndexExpression") {
+      const argument = this.formatExpression(expression.argument);
       return this.sourceNodeHelper(expression, [
         this.formatBase(expression.base),
-        "[",
-        this.formatExpression(expression.index),
-        "]",
+        ...(this.minifier.aliasNameOf(expression.argument)
+          ? ["(", argument, ")"]
+          : [argument]),
+      ]);
+    } else if (expression.type == "IndexExpression") {
+      const name = this.verbatimExpressions.has(expression)
+        ? undefined
+        : this.formatKeyAsName(expression.index);
+      if (name)
+        return this.sourceNodeHelper(expression, [
+          this.formatBase(expression.base),
+          ".",
+          name,
+        ]);
+      return this.sourceNodeHelper(expression, [
+        this.formatBase(expression.base),
+        ...this.formatBracketedKey(expression.index),
       ]);
     } else if (expression.type == "MemberExpression") {
       const fieldRename = this.minifier.getFieldRename(expression.identifier);
@@ -1027,11 +1047,11 @@ export class MinifyFile {
             return this.sourceNodeHelper(
               field,
               [
-                this.sourceNodeHelper(undefined, [
-                  "[",
-                  this.formatExpression(field.key),
-                  "]",
-                ]),
+                this.formatKeyAsName(field.key) ??
+                  this.sourceNodeHelper(
+                    undefined,
+                    this.formatBracketedKey(field.key),
+                  ),
                 "=",
                 this.formatExpression(field.value),
                 comma,
@@ -1040,9 +1060,12 @@ export class MinifyFile {
               ),
             );
           } else if (field.type == "TableValue") {
-            return [this.formatExpression(field.value), comma].filter(
-              (p): p is Exclude<typeof p, undefined> => p !== undefined,
-            );
+            return [
+              comma
+                ? this.formatExpression(field.value)
+                : this.formatLastExpression(field.value),
+              comma,
+            ].filter((p): p is Exclude<typeof p, undefined> => p !== undefined);
           } else {
             // at this point, `field.type == 'TableKeyString'`
             // TODO: keep track of nested scopes (#18)
@@ -1079,6 +1102,52 @@ export class MinifyFile {
     }
   }
 
+  /** `t["name"]`と`{["name"]=}`を、`t.name`と`{name=}`で書けるときの名前。 */
+  private formatKeyAsName(key: Parser.Expression): SourceNode | undefined {
+    if (key.type !== "StringLiteral") return undefined;
+    const fieldRename = this.minifier.getFieldRename(key);
+    if (fieldRename)
+      return this.sourceNodeHelper(
+        key,
+        fieldRename.name,
+        fieldRename.originalName,
+      );
+    const name = identifierText(key);
+    return name !== undefined && !isKeyword(name)
+      ? this.sourceNodeHelper(key, name)
+      : undefined;
+  }
+
+  /** `t[...]`と`{[...]=}`のキー。`[[`が長い文字列の開始と読まれるのを防ぐ。 */
+  private formatBracketedKey(key: Parser.Expression): (string | SourceNode)[] {
+    const formatted = this.formatExpression(key);
+    return edgeToken(formatted, "first").startsWith("[")
+      ? ["[ ", formatted, "]"]
+      : ["[", formatted, "]"];
+  }
+
+  /** 式の並びを、末尾にも`,`を付けた断片の列で返す。 */
+  private formatExpressionList(
+    expressions: readonly Parser.Expression[],
+    // 受け取る値の個数。これより後ろの値は捨てられる。
+    receivers = Infinity,
+  ): (string | SourceNode)[] {
+    return expressions.flatMap((expression, index) => [
+      index === expressions.length - 1 && index + 1 < receivers
+        ? this.formatLastExpression(expression)
+        : this.formatExpression(expression),
+      ",",
+    ]);
+  }
+
+  /** 並びの末尾では、括弧の有無で受け渡す値の個数が変わる。 */
+  private formatLastExpression(expression: Parser.Expression): SourceNode {
+    const formatted = this.formatExpression(expression);
+    return isTruncated(expression)
+      ? this.sourceNodeHelper(expression, ["(", formatted, ")"])
+      : formatted;
+  }
+
   /**
    * インデックス・メンバー参照・呼び出しの基底を出力する。
    *
@@ -1091,6 +1160,7 @@ export class MinifyFile {
   private formatBase(base: Parser.Expression): SourceNode {
     const type = base.type;
     const canStandAsBase =
+      this.minifier.aliasNameOf(base) !== undefined ||
       type == "Identifier" ||
       type == "MemberExpression" ||
       type == "IndexExpression" ||
@@ -1105,39 +1175,6 @@ export class MinifyFile {
     return result;
   }
 
-  // require/dofileへの静的な呼び出しを検出する。実際のモジュール解決はLinkパス
-  // （Minifier.link）が事前に済ませているため、ここでは呼び出し形が
-  // require/dofile への静的文字列呼び出しかどうかを判定するだけでよい（#18）。
-  private matchModuleCall(
-    base: Parser.Expression,
-    argument: Parser.Expression | undefined,
-  ): { kind: "require" | "dofile"; moduleName: string } | undefined {
-    if (base.type !== "Identifier") {
-      return undefined;
-    }
-    if (base.name !== "require" && base.name !== "dofile") {
-      return undefined;
-    }
-    const moduleName = staticStringArgument(argument);
-    if (moduleName === undefined) {
-      return undefined;
-    }
-    return { kind: base.name, moduleName };
-  }
-
-  // CallExpression / StringCallExpression のどちらの構文でも呼べるmatchModuleCall
-  private matchModuleCallExpression(
-    expr: Parser.Expression,
-  ): { kind: "require" | "dofile"; moduleName: string } | undefined {
-    if (expr.type === "CallExpression") {
-      return this.matchModuleCall(expr.base, expr.arguments[0]);
-    }
-    if (expr.type === "StringCallExpression") {
-      return this.matchModuleCall(expr.base, expr.argument);
-    }
-    return undefined;
-  }
-
   private formatModuleReference(
     expression: Parser.Expression,
     ref: { kind: "require" | "dofile"; moduleName: string },
@@ -1148,8 +1185,14 @@ export class MinifyFile {
     }
 
     if (!this.mode.requireWrapper) {
-      // SLモード（無オプション）: requireもキャッシュせずその場展開する
-      // （挙動互換性のため、ホイストした共有ローカルへの参照にはしない）。
+      const shared = this.minifier.sharedFunctionOf(ref.moduleName);
+      if (shared)
+        return this.sourceNodeHelper(expression, [
+          this.generateIdentifier(shared),
+          "()",
+        ]);
+      // SLモード（無オプション）: requireもキャッシュせず、読み込むたびに実行する
+      // （挙動互換性のため、結果を持つ共有ローカルへの参照にはしない）。
       // 式の位置に置けるようにIIFEで包む。
       const body = this.minifier.printModuleInline(ref.moduleName);
       const result = this.sourceNodeHelper(expression, "(function()");
@@ -1164,19 +1207,13 @@ export class MinifyFile {
   }
 
   // Renameパス（#20）が解決済みシンボルテーブルをもとに割り当てた短縮名を参照する。
-  // 対応するローカルシンボルが無い場合（グローバル参照や"self"）は元の名前のまま出力する。
+  // 短縮名が無い場合は元の名前のまま出力する。
   private generateIdentifier(nameItem: Parser.Identifier): SourceNode {
-    const renamed = this.minifier
-      .getRenameResult(this.moduleName)
-      .nameOf(nameItem);
-    // #8bのエイリアス化はノードの`.name`自体を書き換えるため、loc（元のソース上の
-    // 位置）はそのままでもnameItem.nameはもう元の識別子名ではない。Source Mapの
-    // namesフィールドには常に「元のソースで書かれていた名前」を載せる必要がある。
-    const originalName = originalNameOf(nameItem) ?? nameItem.name;
+    const renamed = this.minifier.nameOf(nameItem);
     return this.sourceNodeHelper(
       nameItem,
       renamed ?? nameItem.name,
-      originalName,
+      nameItem.name,
     );
   }
 }

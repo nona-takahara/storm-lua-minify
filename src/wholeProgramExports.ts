@@ -646,29 +646,41 @@ export function analyzeWholeProgramExports(
       if (!field.live) fieldQueue.push(field);
     });
   };
+  const enqueueDependencies = (field: MutableField) => {
+    field.dependencies.forEach((dependency) => {
+      if (!dependency.live) fieldQueue.push(dependency);
+    });
+    field.callableDependencies.forEach((callable) =>
+      callableQueue.push(callable),
+    );
+    field.shapeDependencies.forEach(enqueueObject);
+    field.definitions.forEach((definition) => {
+      const callable =
+        definition.value.type === "FunctionDeclaration"
+          ? callableByDeclaration.get(definition.value)
+          : undefined;
+      if (callable) callableQueue.push(callable);
+      const reExport = exportObjectOf(definition.value);
+      if (reExport && reExport.id !== field.object.id) enqueueObject(reExport);
+    });
+  };
+  // 使われないフィールドでも、捨てられない初期化式は残って実行される。その式が
+  // 使うものは消せない。
+  allFields().forEach((field) => {
+    const evaluated = field.definitions.some(
+      ({ module, value }) =>
+        value.type !== "FunctionDeclaration" &&
+        !module.analysis.facts.discardabilityOf(value).discardable,
+    );
+    if (evaluated) enqueueDependencies(field);
+  });
   while (fieldQueue.length > 0 || callableQueue.length > 0) {
     while (fieldQueue.length > 0) {
       const field = fieldQueue.shift();
       if (!field) break;
       if (field.live) continue;
       field.live = true;
-      field.dependencies.forEach((dependency) => {
-        if (!dependency.live) fieldQueue.push(dependency);
-      });
-      field.callableDependencies.forEach((callable) =>
-        callableQueue.push(callable),
-      );
-      field.shapeDependencies.forEach(enqueueObject);
-      field.definitions.forEach((definition) => {
-        const callable =
-          definition.value.type === "FunctionDeclaration"
-            ? callableByDeclaration.get(definition.value)
-            : undefined;
-        if (callable) callableQueue.push(callable);
-        const reExport = exportObjectOf(definition.value);
-        if (reExport && reExport.id !== field.object.id)
-          enqueueObject(reExport);
-      });
+      enqueueDependencies(field);
     }
     while (callableQueue.length > 0) {
       const callable = callableQueue.shift();

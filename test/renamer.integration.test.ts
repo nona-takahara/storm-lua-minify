@@ -11,6 +11,7 @@ use(second)
 `;
 
 const BASE_MODE = {
+  localInlining: false,
   requireWrapper: false,
   localDeclarationMerging: false,
   localDeclarationHoisting: false,
@@ -57,7 +58,7 @@ describe("liveness-based identifier coloring", () => {
     });
 
     expect(result.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local a=2 use(a)",
+      "local g=1use(g)local g=2use(g)",
     );
     expect(result.map.names).toEqual(
       expect.arrayContaining(["first", "second"]),
@@ -111,10 +112,10 @@ describe("liveness-based identifier coloring", () => {
     });
 
     expect(preserved.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local b=2 use(b)",
+      "local g=1use(g)local h=2use(h)",
     );
     expect(optedIn.code.replaceAll("\n", " ")).toBe(
-      "local a=1 use(a)local a=2 use(a)",
+      "local g=1use(g)local g=2use(g)",
     );
   });
 

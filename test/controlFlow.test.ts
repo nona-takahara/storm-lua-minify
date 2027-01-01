@@ -1,6 +1,7 @@
 import Parser from "luaparse";
 import { describe, expect, test } from "vitest";
 import { analyzeControlFlow, ControlFlowNode } from "../src/controlFlow";
+import { randomLuaProgram } from "./lib/randomLua";
 import { resolveScopes } from "../src/resolver";
 
 function analyze(chunk: Parser.Chunk, version = 0) {
@@ -182,5 +183,41 @@ describe("intraprocedural control-flow graph", () => {
     const unresolvedFlow = analyze(unresolved);
     expect(unresolvedFlow.complete).toBe(false);
     expect(unresolvedFlow.unknownEdges).toHaveLength(1);
+  });
+});
+
+describe("dominance", () => {
+  test("agrees with reachability after removing a node", () => {
+    for (let seed = 0; seed < 25; seed++) {
+      const chunk = Parser.parse(randomLuaProgram(seed, 25), {
+        luaVersion: "5.3",
+        locations: true,
+        ranges: true,
+      });
+      const flow = analyzeControlFlow(chunk, resolveScopes(chunk));
+      flow.units.forEach((unit) => {
+        const nodes = flow.nodes.filter((node) => node.unit === unit);
+        const entry = nodes.find((node) => node.kind === "entry");
+        const reachableWithout = (removed?: (typeof nodes)[number]) => {
+          const reached = new Set<(typeof nodes)[number]>();
+          const visit = (node: (typeof nodes)[number]): void => {
+            if (node === removed || reached.has(node)) return;
+            reached.add(node);
+            node.successors.forEach((edge) => {
+              visit(edge.to);
+            });
+          };
+          if (entry) visit(entry);
+          return reached;
+        };
+        const reachable = [...reachableWithout()];
+        reachable.forEach((first) => {
+          const others = reachableWithout(first);
+          reachable.forEach((last) => {
+            expect(flow.nodeDominates(first, last)).toBe(!others.has(last));
+          });
+        });
+      });
+    }
   });
 });

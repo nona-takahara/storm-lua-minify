@@ -46,11 +46,11 @@ export interface ResolvedMethodCall {
 }
 
 export interface ResolvedConstructorCall {
+  readonly returnedSymbol: Symbol | undefined;
   readonly moduleName: string;
   readonly call: CallSite;
   readonly target: Callable;
   readonly object: ProgramObjectIdentity;
-  readonly returnedSymbol: Symbol;
   readonly arguments: readonly Parser.Expression[];
 }
 
@@ -75,6 +75,8 @@ export interface WholeProgramObjectAnalysis {
   effectsOfMethodCall(call: CallSite): FunctionSummary["effects"];
 }
 
+type AstNode = Parser.Statement | Parser.Expression;
+
 interface MutableObject {
   readonly id: string;
   readonly moduleName: string;
@@ -84,8 +86,9 @@ interface MutableObject {
 }
 
 interface ConstructorTemplate {
+  /** 戻り値を持つlocal。呼び出しの結果をそのまま返すなら`undefined`。 */
+  readonly returnedSymbol: Symbol | undefined;
   readonly callable: Callable;
-  readonly returnedSymbol: Symbol;
   readonly prototype: Parser.Expression;
   readonly base: Parser.Expression;
   readonly module: WholeProgramModule;
@@ -113,6 +116,15 @@ export function analyzeWholeProgramObjects(
     module.analysis.assertCurrent();
   });
   const moduleByName = new Map(modules.map((module) => [module.name, module]));
+  // 何度も調べ直すので、プログラムの節は最初に並べておく。
+  const nodes = new Map(
+    modules.map((module) => {
+      const list: AstNode[] = [];
+      walkStatements(module.chunk.body, (node) => list.push(node));
+      return [module, list];
+    }),
+  );
+  const nodesOf = (module: WholeProgramModule) => nodes.get(module) ?? [];
   const moduleOfNode = new WeakMap<object, WholeProgramModule>();
   const callableModule = new Map<Callable, WholeProgramModule>();
   const callableOfDeclaration = new WeakMap<
@@ -121,7 +133,7 @@ export function analyzeWholeProgramObjects(
   >();
   const callSiteOfExpression = new WeakMap<Parser.Expression, CallSite>();
   modules.forEach((module) => {
-    walkStatements(module.chunk.body, (node) => moduleOfNode.set(node, module));
+    nodesOf(module).forEach((node) => moduleOfNode.set(node, module));
     module.analysis.callGraph.functions.forEach((callable) => {
       callableModule.set(callable, module);
       callableOfDeclaration.set(callable.declaration, callable);
@@ -170,7 +182,7 @@ export function analyzeWholeProgramObjects(
   };
 
   modules.forEach((module) => {
-    visitExpressions(module.chunk.body, (expression) => {
+    nodesOf(module).forEach((expression) => {
       if (expression.type === "TableConstructorExpression")
         objectForTable(expression, module);
     });
@@ -221,7 +233,7 @@ export function analyzeWholeProgramObjects(
   while (changed) {
     changed = false;
     modules.forEach((module) => {
-      visitBindings(module.chunk.body, (target, value) => {
+      visitBindings(nodesOf(module), (target, value) => {
         const symbol = module.resolved.symbolOf(target);
         if (!symbol || !stableSymbol(symbol, module.analysis)) return;
         const incoming = directValues(value, module);
@@ -252,12 +264,12 @@ export function analyzeWholeProgramObjects(
         if (current.size !== before) changed = true;
       }
     });
-    valuesOfExpressionCleanup(valuesOfExpression, modules);
+    valuesOfExpressionCleanup(valuesOfExpression, nodes);
   }
 
   // Member function declarations establish prototype fields by object identity.
   modules.forEach((module) => {
-    walkStatements(module.chunk.body, (node) => {
+    nodesOf(module).forEach((node) => {
       if (node.type !== "FunctionDeclaration") return;
       const declaration = node;
       if (declaration.identifier?.type !== "MemberExpression") return;
@@ -294,7 +306,7 @@ export function analyzeWholeProgramObjects(
         );
       }
     });
-    walkStatements(module.chunk.body, (node) => {
+    nodesOf(module).forEach((node) => {
       if (node.type !== "ForGenericStatement") return;
       recognizeKeyPreservingTransfers(node, module.resolved).forEach(
         (transfer) => {
@@ -434,7 +446,7 @@ export function analyzeWholeProgramObjects(
         });
         valuesOfExpression.set(call.call, new Set([instance]));
       });
-      visitBindings(module.chunk.body, (target, value) => {
+      visitBindings(nodesOf(module), (target, value) => {
         const symbol = module.resolved.symbolOf(target);
         if (!symbol || !stableSymbol(symbol, module.analysis)) return;
         if (unionInto(valuesOfSymbol, symbol, directValues(value, module)))
@@ -456,12 +468,12 @@ export function analyzeWholeProgramObjects(
         });
       });
     });
-    valuesOfExpressionCleanup(valuesOfExpression, modules, true);
+    valuesOfExpressionCleanup(valuesOfExpression, nodes, true);
   }
 
   // Invalidate only identities that cross an unproved observation/mutation boundary.
   modules.forEach((module) => {
-    walkStatements(module.chunk.body, (node) => {
+    nodesOf(module).forEach((node) => {
       if (node.type === "AssignmentStatement") {
         const statement = node;
         if (factoryCopyAssignments.has(statement)) return;
@@ -919,32 +931,32 @@ function recognizeConstructor(
   targetsOf: (call: Parser.CallExpression) => ReadonlySet<Callable>,
 ): ConstructorTemplate | undefined {
   const returned = callable.declaration.body.at(-1);
-  if (
-    returned?.type !== "ReturnStatement" ||
-    returned.arguments.length !== 1 ||
-    returned.arguments[0].type !== "Identifier"
-  )
+  if (returned?.type !== "ReturnStatement" || returned.arguments.length !== 1)
     return undefined;
-  const returnedSymbol = module.resolved.symbolOf(returned.arguments[0]);
-  if (!returnedSymbol) return undefined;
+  const [result] = returned.arguments;
   let template: ConstructorTemplate | undefined;
+  const returnedSymbol =
+    result.type === "Identifier" ? module.resolved.symbolOf(result) : undefined;
+  const recognize = (value: Parser.Expression) => {
+    if (value.type !== "CallExpression") return;
+    if (![...targetsOf(value)].some((target) => factories.has(target))) return;
+    if (value.arguments.length < 2) return;
+    template = {
+      callable,
+      returnedSymbol,
+      base: value.arguments[0],
+      prototype: value.arguments[1],
+      module,
+    };
+  };
+  recognize(result);
+  if (!returnedSymbol) return template;
   callable.declaration.body.forEach((statement) => {
     if (statement.type !== "LocalStatement") return;
     statement.variables.forEach((variable, index) => {
       if (module.resolved.symbolOf(variable) !== returnedSymbol) return;
       const value = statement.init.at(index);
-      if (!value) return;
-      if (value.type !== "CallExpression") return;
-      if (![...targetsOf(value)].some((target) => factories.has(target)))
-        return;
-      if (value.arguments.length < 2) return;
-      template = {
-        callable,
-        returnedSymbol,
-        base: value.arguments[0],
-        prototype: value.arguments[1],
-        module,
-      };
+      if (value) recognize(value);
     });
   });
   return template;
@@ -959,23 +971,23 @@ function sourceRangeOf(node: object): {
 
 function valuesOfExpressionCleanup(
   cache: WeakMap<Parser.Expression, Set<MutableObject>>,
-  modules: readonly WholeProgramModule[],
+  nodes: ReadonlyMap<WholeProgramModule, readonly AstNode[]>,
   retainCalls = false,
 ): void {
-  modules.forEach((module) => {
-    visitExpressions(module.chunk.body, (expression) => {
-      if (retainCalls && expression.type === "CallExpression") return;
-      if (expression.type !== "TableConstructorExpression")
-        cache.delete(expression);
+  nodes.forEach((list) => {
+    list.forEach((node) => {
+      if (retainCalls && node.type === "CallExpression") return;
+      if (node.type !== "TableConstructorExpression")
+        cache.delete(node as Parser.Expression);
     });
   });
 }
 
 function visitBindings(
-  body: readonly Parser.Statement[],
+  nodes: readonly AstNode[],
   visit: (target: Parser.Identifier, value: Parser.Expression) => void,
 ): void {
-  walkStatements(body, (node) => {
+  nodes.forEach((node) => {
     if (node.type === "LocalStatement") {
       const statement = node;
       statement.variables.forEach((target, index) => {
@@ -996,14 +1008,7 @@ function visitBindings(
 
 function walkStatements(
   body: readonly Parser.Statement[],
-  visit: (node: Parser.Statement | Parser.Expression) => void,
+  visit: (node: AstNode) => void,
 ): void {
   walkBlockDeep(body, { onStatement: visit, onExpression: visit });
-}
-
-function visitExpressions(
-  body: readonly Parser.Statement[],
-  visit: (expression: Parser.Expression) => void,
-): void {
-  walkBlockDeep(body, { onExpression: visit });
 }

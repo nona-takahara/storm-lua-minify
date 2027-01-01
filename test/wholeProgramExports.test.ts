@@ -1,5 +1,6 @@
 import { SourceMapConsumer } from "source-map";
 import { describe, expect, test } from "vitest";
+import type { MinifierMode } from "../src/minifier";
 import { minifyTemporaryLuaProject } from "./lib/minifierHarness";
 import { expectLuaProjectOutput } from "./lib/luaProjectAssertions";
 
@@ -17,7 +18,7 @@ const mode = {
 function minify(
   dependency: string,
   main: string,
-  overrides: Partial<typeof mode> = {},
+  overrides: Partial<MinifierMode> = {},
 ) {
   return minifyTemporaryLuaProject(
     { "dependency.lua": dependency, "main.lua": main },
@@ -72,7 +73,7 @@ return first.used()+second.used()
       `local exports={} exports.dead=mark("initializer") return exports`,
       `local log={} function mark(value) log[#log+1]=value return value end require("dependency") return table.concat(log,",")`,
     );
-    expect(result.code).toContain('mark("initializer")');
+    expect(result.code).toContain('mark"initializer"');
     expect(result.code).not.toContain("exports.dead=");
     expectLuaProjectOutput(result, "true\tinitializer\n");
     expect(result.minifier.optimizationDiagnostics).toContainEqual(
@@ -130,6 +131,7 @@ function exports.used() return helper() end
 return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
+      { functionInlining: false },
     );
     expect(result.code).toContain("constant=7");
     expect(result.code).toContain("helper");
@@ -288,13 +290,14 @@ return exports
       `
 local exports={}
 local value=1
-function exports.used() local value=2 return value end
+function exports.used() local value={2} return value[1] end
 function exports.dead() return value end
 return exports
 `,
       `local dependency=require("dependency") return dependency.used()`,
+      { localInlining: false },
     );
-    expect(result.code).toMatch(/local\s+value=2\s+return\s+value/);
+    expect(result.code).toMatch(/local\s+value=\{2\}\s*return\s+value\[1\]/);
     expect(result.code).not.toContain("value=1");
     expectLuaProjectOutput(result, "true\t2\n");
     expect(result.code).not.toContain("exports.dead");
@@ -343,7 +346,7 @@ return exports
       `local exports={} exports["used"]=1 exports["dead"]=2 return exports`,
       `local dependency=require("dependency") return dependency["used"]`,
     );
-    expect(result.code).toContain('exports["used"]=1');
+    expect(result.code).toContain("exports.used=1");
     expect(result.code).not.toContain('exports["dead"]=2');
   });
 
@@ -362,5 +365,25 @@ return exports
       `require("dependency") return 1`,
     );
     expect(result.code).not.toContain("exports.dead=1");
+  });
+
+  test.each([
+    ["a call", `one.unused=tostring(two["used"])`],
+    ["an operator", `one.unused=two.used<3`],
+    [
+      "another definition of the same field",
+      `one.unused=two.used one.unused=print()`,
+    ],
+  ])("keeps fields read by %s that stays in the output", (_name, source) => {
+    const result = minifyTemporaryLuaProject(
+      {
+        "main.lua": `local one,two=require("one"),require("two") ${source} return 1`,
+        "one.lua": "return {}",
+        "two.lua": "return {used=2,dead=5}",
+      },
+      mode,
+    );
+    expect(result.code).toContain("used=2");
+    expect(result.code).not.toContain("dead=5");
   });
 });

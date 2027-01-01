@@ -22,6 +22,7 @@ describe("transactional final-output selection", () => {
       source,
       {
         requireWrapper: false,
+        localInlining: false,
         runtimeProfile: "stormworks",
         collectOptimizationDiagnostics: true,
       },
@@ -46,7 +47,7 @@ describe("transactional final-output selection", () => {
     expect(selected.minifier.optimizationDiagnostics).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pass: "statement-scheduler-final-cost",
+          pass: "local-declaration-hoisting-final-cost",
           decision: "accepted",
           reason: "final-output-shorter",
         }),
@@ -66,6 +67,7 @@ use(run)
 `;
     const selected = minifyTemporaryLuaSource(source, {
       requireWrapper: false,
+      localInlining: false,
       runtimeProfile: "stormworks",
       optimizations: false,
       identifierOptimizations: true,
@@ -76,7 +78,7 @@ use(run)
     expect(selected.minifier.optimizationDiagnostics).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pass: "statement-scheduler-final-cost",
+          pass: "local-declaration-hoisting-final-cost",
           decision: "accepted",
           reason: "final-output-shorter",
         }),
@@ -113,7 +115,7 @@ use(run)
     expect(selected.minifier.optimizationDiagnostics).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pass: "statement-scheduler-final-cost",
+          pass: "local-declaration-merging-final-cost",
           decision: "rejected",
           reason: "final-output-not-shorter",
         }),

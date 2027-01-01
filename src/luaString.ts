@@ -51,6 +51,11 @@ export function decodeLuaStringLiteral(
   for (let index = 1; index < raw.length - 1; index++) {
     const current = raw[index];
     if (current !== "\\") {
+      const unit = raw.charCodeAt(index);
+      if (unit < 0x80) {
+        bytes.push(unit);
+        continue;
+      }
       const codePoint = raw.codePointAt(index);
       if (codePoint === undefined) {
         return { ok: false, reason: "invalid-code-point" };
@@ -118,9 +123,11 @@ export function decodeLuaStringLiteral(
 }
 
 export function luaByteStringKey(value: LuaByteString): string {
-  return Array.from(value.bytes, (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
+  return Buffer.from(
+    value.bytes.buffer,
+    value.bytes.byteOffset,
+    value.bytes.length,
+  ).toString("hex");
 }
 
 export function compareLuaByteStrings(

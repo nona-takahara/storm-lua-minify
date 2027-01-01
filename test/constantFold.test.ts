@@ -31,17 +31,16 @@ function fold(code: string): Parser.Chunk {
   const chunk = Parser.parse(code, PARSE_SETTINGS);
   const metadata = new SourceMetadata(chunk, code);
   let resolved = resolveScopes(chunk);
-  while (
-    foldConstants(
+  for (;;) {
+    const { evaluated, propagated } = foldConstants(
       chunk,
       resolved,
       metadata,
       analyzeOptimizerFacts(chunk, resolved),
-    )
-  ) {
+    );
+    if (!evaluated && !propagated) return chunk;
     resolved = resolveScopes(chunk);
   }
-  return chunk;
 }
 
 function foldExpr(exprSource: string): Parser.Expression {
@@ -253,11 +252,7 @@ print(value,output)
 
   test("10 % 1e-300 keeps the precision of the true remainder", () => {
     // Directly evaluating `a - floor(a / b) * b` loses precision at this scale.
-    assertFloat(foldExpr("10 % 1e-300"), 10 % 1e-300);
-    assert.notEqual(
-      (foldExpr("10 % 1e-300") as Parser.NumericLiteral).value,
-      0,
-    );
+    assertBoolean(foldExpr("10 % 1e-300 == 0"), false);
   });
 
   test("5.5 % -2 keeps Lua's floored sign", () => {
@@ -300,8 +295,8 @@ print(value,output)
     assertBoolean(foldExpr("not nil"), true);
   });
 
-  test("1<2 folds to true", () => {
-    assertBoolean(foldExpr("1<2"), true);
+  test("10<20 folds to true", () => {
+    assertBoolean(foldExpr("10<20"), true);
   });
 
   test("1==1.0 folds to true (int/float compare by value)", () => {
@@ -667,19 +662,29 @@ print(value,output)
     });
   });
 
-  test("foldConstants defaults to disabled: output is unchanged without the option", () => {
-    const code = `
-    local x = 1 + 2
-    return x
-  `;
-    const withoutOption = minifyTemporaryLuaSource(code, {
-      requireWrapper: false,
-    }).code;
-    const withOptionFalse = minifyTemporaryLuaSource(code, {
-      requireWrapper: false,
-      constantOptimizations: false,
-    }).code;
-    assert.equal(withoutOption, withOptionFalse);
-    assert.ok(withoutOption.includes("+"));
+  test("constant optimizations are on by default and can be turned off", () => {
+    const code = "local x = 1 + 2 return x";
+    const minify = (options: object) =>
+      minifyTemporaryLuaSource(code, { requireWrapper: false, ...options })
+        .code;
+    assert.equal(minify({ runtimeProfile: "stormworks" }), "return\n3");
+    assert.match(minify({ constantOptimizations: false }), /1\+2/);
+  });
+
+  test.each(["1/3", "2^0.5", "2^31", "1<2", "0xF<<40"])(
+    "keeps %s, whose value is longer than the expression",
+    (source) => {
+      assert.equal(foldExpr(source).type, "BinaryExpression");
+    },
+  );
+
+  test("computes through an intermediate value that is too long to print", () => {
+    assertFloat(foldExpr("1/3*3"), 1);
+    assertBoolean(foldExpr("1/3>0.3"), true);
+  });
+
+  test("does not fold powers whose last digit may differ from Lua", () => {
+    assert.equal(foldExpr("1.1^100 > 13780").type, "BinaryExpression");
+    assertFloat(foldExpr("2^10+1"), 1025);
   });
 });

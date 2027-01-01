@@ -1,0 +1,36 @@
+/** Standard tables that reach every variable of the program, so their contents are never closed. */
+export const REFLECTIVE_GLOBALS = new Set(["_ENV", "_G", "debug"]);
+
+/** Lua standard globals. Their results are scalars or values the program already owns. */
+export const STANDARD_GLOBALS = new Set([
+  "_VERSION",
+  "assert",
+  "collectgarbage",
+  "coroutine",
+  "dofile",
+  "error",
+  "getmetatable",
+  "ipairs",
+  "load",
+  "loadfile",
+  "math",
+  "next",
+  "os",
+  "pairs",
+  "pcall",
+  "print",
+  "rawequal",
+  "rawget",
+  "rawlen",
+  "rawset",
+  "require",
+  "select",
+  "setmetatable",
+  "string",
+  "table",
+  "tonumber",
+  "tostring",
+  "type",
+  "utf8",
+  "xpcall",
+]);

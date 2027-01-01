@@ -4,7 +4,7 @@ import {
   OptimizationOptionKey,
   optimizationOptionDefinitions,
 } from "./options";
-import { SourceMappingUrlStyle } from "./output";
+import { SOURCE_MAPPING_URL_STYLES, SourceMappingUrlStyle } from "./output";
 
 export interface FileConfiguration {
   readonly mode: MinifierMode;
@@ -93,11 +93,13 @@ export function parseConfiguration(
       mode.neverRenameFields = new Set(rawValue);
       return;
     }
-    if (rawValue !== "legacy" && rawValue !== "line" && rawValue !== "strict")
+    sourceMappingUrlStyle = SOURCE_MAPPING_URL_STYLES.find(
+      (style) => style === rawValue,
+    );
+    if (!sourceMappingUrlStyle)
       throw new Error(
-        `${path}: source-mapping-url-style must be legacy, line, or strict`,
+        `${path}: source-mapping-url-style must be one of ${SOURCE_MAPPING_URL_STYLES.join(", ")}`,
       );
-    sourceMappingUrlStyle = rawValue;
   });
   return { mode, sourceMappingUrlStyle };
 }

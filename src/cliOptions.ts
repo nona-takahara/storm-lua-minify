@@ -1,5 +1,6 @@
 import { Command, Option } from "commander";
 import { optimizationOptionDefinitions } from "./options";
+import { SOURCE_MAPPING_URL_STYLES } from "./output";
 
 function addBooleanSwitch(
   command: Command,
@@ -23,10 +24,23 @@ function addBooleanSwitch(
 /** Build the v1 CLI surface without materializing inherited defaults. */
 export function createCliProgram(): Command {
   const command = new Command()
-    .version("0.11.0")
+    .version("0.12.0")
     .description("A Lua minifier also outputs source map")
     .argument("[files...]", "Lua input files")
-    .option("--config <path>", "JSON configuration file")
+    .option(
+      "--config <path>",
+      "JSON configuration file (with --init or --init-stormworks, the file to create)",
+    )
+    .option(
+      "--init",
+      "Create a configuration file for plain Lua 5.3 instead of minifying; it protects every global the input files assign",
+    )
+    .addOption(
+      new Option(
+        "--init-stormworks",
+        "Same as --init, for Stormworks",
+      ).conflicts("init"),
+    )
     .addOption(
       new Option("--runtime-profile <profile>", "Target runtime semantics")
         .choices(["stormworks", "lua53"])
@@ -55,9 +69,9 @@ export function createCliProgram(): Command {
     .addOption(
       new Option(
         "--source-mapping-url-style <style>",
-        "sourceMappingURL output style",
+        "sourceMappingURL output style (none omits it)",
       )
-        .choices(["legacy", "line", "strict"])
+        .choices(SOURCE_MAPPING_URL_STYLES)
         .default(undefined),
     );
 

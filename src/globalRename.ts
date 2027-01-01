@@ -1,23 +1,16 @@
-// #8a: 内部でのみ使用するグローバル識別子の短縮。
+// グローバルの名前を短くしてよいかの判定。割り当てはrenamer.tsが行う。
 //
-// グローバル名はモジュールをまたいで1つのランタイム束縛を共有する
-// （Luaのグローバルは単一の_ENVテーブルを介して全ファイルで共有される）。
-// そのため、ローカル変数のRenameパス（renamer.ts）とは異なり、あるモジュールの
-// スコープ内だけで完結させず、リンクされた全モジュールを横断して1回だけ
-// 判定・採番する。
+// グローバルはモジュールをまたいで1つの束縛を共有するため、リンクされた全モジュールを
+// 横断して判定する。「プログラムのどこかで代入されている」名前だけを内部用とみなす。
+// 一度も代入されていない名前は、エンジンや標準ライブラリから供給される値と考える。
 //
-// 「内部でのみ使用する」とみなす条件は、プログラム中のどこか（どのモジュールでも
-// よい）で代入先として出現していること（resolver.tsのGlobalBinding.writes）。
-// 一度も代入されていないグローバルは、エンジンや標準ライブラリなど外部から
-// 供給される値を読むだけとみなし、安全側に倒してリネームしない。
-//
-// この「代入されていれば内部用」というヒューリスティックだけでは、
-// エンジン側が特定の名前を探して呼び出す規約（コールバックエントリポイント）を
-// 誤ってリネームしてしまう危険がある。そのようなコールバック名は
-// `neverRename`（configのnever-rename-globalsまたはCLI指定由来）に
-// 含めることで、代入の有無に関わらず常にリネーム対象から除外する。
+// エンジンが名前で探して呼び出す関数（`onTick`など）や、外から値が入る名前は、代入の
+// 有無では見分けられない。ゲームの更新に追従せずに済むよう、そうした名前の一覧は
+// 内蔵せず、`neverRename`（設定・CLI・注釈での指定）だけで守る。
+import Parser from "luaparse";
+import { walkBlockDeep } from "./astWalk";
 import { ResolveResult } from "./resolver";
-import { generateCandidate, isAvailable } from "./renamer";
+import { RuntimeProfile } from "./runtimeEnvironment";
 import { RESERVED_MODULE_FUNCTION_NAMES } from "./linker";
 
 /**
@@ -37,48 +30,81 @@ export function collectProgramWrittenGlobals(
   return written;
 }
 
-export function classifyAndRenameGlobals(
+/**
+ * `math.floor`のように中の値を読む以外の形で使われるグローバル。別の変数へ渡したり、
+ * 中身へ代入したりしているので、中の値が変わるかもしれない。
+ */
+export function collectGlobalsUsedAsValue(
+  chunk: Parser.Chunk,
+  resolved: ResolveResult,
+): Set<string> {
+  const names = new Set<string>();
+  const targets = new Set<Parser.Expression>();
+  const memberBases = new Set<Parser.Expression>();
+  walkBlockDeep(chunk.body, {
+    onStatement: (statement) => {
+      if (statement.type === "AssignmentStatement")
+        statement.variables.forEach((variable) => targets.add(variable));
+      if (statement.type === "FunctionDeclaration" && statement.identifier)
+        targets.add(statement.identifier);
+    },
+    onExpression: (expression) => {
+      if (
+        expression.type === "MemberExpression" &&
+        expression.indexer === "." &&
+        !targets.has(expression)
+      )
+        memberBases.add(expression.base);
+    },
+    onIdentifierReference: (identifier) => {
+      if (
+        resolved.isGlobalReference(identifier) &&
+        !memberBases.has(identifier)
+      )
+        names.add(identifier.name);
+    },
+  });
+  return names;
+}
+
+/**
+ * グローバルを、文字列の名前を通して読み書きするかもしれないか。
+ * - `replaced`: `_G`や`_ENV`を使う。どのグローバルも差し替わりうる。
+ * - `loaded`: `load`などで、別のコードがグローバルを読み書きしうる。
+ */
+export function dynamicGlobalAccess(
+  resolves: Iterable<ResolveResult>,
+  runtimeProfile: RuntimeProfile,
+): "none" | "loaded" | "replaced" {
+  let result: "none" | "loaded" = "none";
+  for (const { globals, symbols } of resolves) {
+    if (
+      ["_ENV", "_G", "getfenv", "setfenv"].some((name) => globals.has(name)) ||
+      symbols.some(({ name }) => name === "_ENV")
+    )
+      return "replaced";
+    if (
+      ["load", "loadfile", "loadstring"].some((name) => globals.has(name)) ||
+      // Stormworksの`debug`は、文字を出力する`debug.log`だけを持つ。
+      (runtimeProfile !== "stormworks" && globals.has("debug"))
+    )
+      result = "loaded";
+  }
+  return result;
+}
+
+/** 名前を変えてよいグローバルを集める。 */
+export function collectRenameableGlobals(
   moduleResolve: ReadonlyMap<string, ResolveResult>,
   neverRename: ReadonlySet<string>,
-  reserved: ReadonlySet<string>,
-): Map<string, string> {
-  const everWritten = collectProgramWrittenGlobals(moduleResolve);
-  const totalReferenceCount = new Map<string, number>();
-
-  moduleResolve.forEach((resolved) => {
-    resolved.globals.forEach((binding) => {
-      totalReferenceCount.set(
-        binding.name,
-        (totalReferenceCount.get(binding.name) ?? 0) +
-          binding.references.length,
-      );
-    });
-  });
-
-  // require/dofileはPrintパスが名前文字列で再検出するため、通常は代入対象に
-  // ならないが（そのため既にeverWrittenに入らない）、ユーザーコードが
-  // `require = ...`のように再代入する非現実的なケースへの防御として明示的にも除外する。
-  const qualifying = [...everWritten].filter(
-    (name) =>
-      !neverRename.has(name) && !RESERVED_MODULE_FUNCTION_NAMES.has(name),
+  runtimeProfile: RuntimeProfile,
+): Set<string> {
+  if (dynamicGlobalAccess(moduleResolve.values(), runtimeProfile) !== "none")
+    return new Set();
+  return new Set(
+    [...collectProgramWrittenGlobals(moduleResolve)].filter(
+      (name) =>
+        !neverRename.has(name) && !RESERVED_MODULE_FUNCTION_NAMES.has(name),
+    ),
   );
-
-  const orderedNames = qualifying.sort(
-    (a, b) =>
-      (totalReferenceCount.get(b) ?? 0) - (totalReferenceCount.get(a) ?? 0),
-  );
-
-  const usedShortNames = new Set<string>(reserved);
-  const globalRenames = new Map<string, string>();
-  let counter = 0;
-  orderedNames.forEach((name) => {
-    let candidate: string;
-    do {
-      candidate = generateCandidate(counter++);
-    } while (!isAvailable(candidate, usedShortNames));
-    usedShortNames.add(candidate);
-    globalRenames.set(name, candidate);
-  });
-
-  return globalRenames;
 }

@@ -440,6 +440,7 @@ return choose(true,1)+choose(true,2)+choose(true,3)
       requireWrapper: false,
       runtimeProfile: "stormworks",
       localDeclarationMerging: false,
+      globalAliasing: false,
       collectOptimizationDiagnostics: true,
     });
     const offset = result.code.indexOf("external");

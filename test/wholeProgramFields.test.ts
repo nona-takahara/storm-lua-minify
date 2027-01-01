@@ -43,6 +43,7 @@ return Class
       unusedLocalRemoval: false,
       unusedFunctionRemoval: false,
       identifierOptimizations: false,
+      localInlining: false,
       collectOptimizationDiagnostics,
       assumeAnnotations,
     },
@@ -141,6 +142,7 @@ return value.enabled
         localDeclarationHoisting: false,
         tableReadMerging: false,
         identifierOptimizations: false,
+        localInlining: false,
       },
     );
     expect(result.code).toContain("value.enabled");
@@ -289,6 +291,7 @@ return value.enabled
         localDeclarationHoisting: false,
         tableReadMerging: false,
         identifierOptimizations: false,
+        localInlining: false,
       },
     );
     expect(result.code).toMatch(/return\s*"base"/);
